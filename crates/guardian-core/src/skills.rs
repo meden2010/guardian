@@ -86,7 +86,10 @@ pub fn select_and_render_skills(
 
     let mut out = String::new();
     for skill in selected {
-        let block = format!("### [{}] {}\n{}\n\n", skill.id, skill.title, skill.checklist);
+        let block = format!(
+            "### [{}] {}\n{}\n\n",
+            skill.id, skill.title, skill.checklist
+        );
         if out.len() + block.len() <= MAX_SKILLS_CHARS {
             out.push_str(&block);
         }

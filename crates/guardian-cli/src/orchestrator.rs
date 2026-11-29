@@ -79,7 +79,8 @@ pub async fn run_orchestrated_review(
         .collect();
 
     // Level 2 semantic PR collision hint for the Security/Contracts subagent.
-    let sec_file_context = build_collision_enriched_context(input.file_context, input.pr_collisions);
+    let sec_file_context =
+        build_collision_enriched_context(input.file_context, input.pr_collisions);
 
     let logic_fut = async {
         if logic_cats.is_empty() {
@@ -248,7 +249,9 @@ fn build_collision_enriched_context(
     if !buf.is_empty() && !buf.ends_with('\n') {
         buf.push('\n');
     }
-    buf.push_str("=== Open PRs Touching Overlapping Files (Watch for Contract/Breaking Collisions) ===\n");
+    buf.push_str(
+        "=== Open PRs Touching Overlapping Files (Watch for Contract/Breaking Collisions) ===\n",
+    );
     for col in pr_collisions.iter().take(5) {
         buf.push_str(&format!(
             "- PR #{} ({}): {}\n",

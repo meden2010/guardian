@@ -588,9 +588,7 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
         );
         let cost_str = crate::fix_advisor::format_cost_usd(est_usd, false, is_es);
         let fix_est_line = if is_es {
-            format!(
-                "> **Costo estimado de corrección (IA):** ~{est_tokens} tokens · {cost_str}\n"
-            )
+            format!("> **Costo estimado de corrección (IA):** ~{est_tokens} tokens · {cost_str}\n")
         } else {
             format!("> **Estimated AI fix cost:** ~{est_tokens} tokens · {cost_str}\n")
         };

@@ -957,7 +957,10 @@ fn run_local_git_diff(staged: bool, base: Option<&str>) -> Result<String> {
         .context("ERR_GIT_DIFF: failed running `git diff`")?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("ERR_GIT_DIFF: `git diff` exited non-zero: {}", stderr.trim());
+        anyhow::bail!(
+            "ERR_GIT_DIFF: `git diff` exited non-zero: {}",
+            stderr.trim()
+        );
     }
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }

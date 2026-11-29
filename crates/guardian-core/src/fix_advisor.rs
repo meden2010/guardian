@@ -358,7 +358,11 @@ pub fn format_cost_usd(cost_usd: f64, is_local: bool, _is_es: bool) -> String {
 mod tests {
     use super::*;
 
-    fn sample_finding(category: FindingCategory, severity: Severity, suggestion: Option<&str>) -> ValidatedFinding {
+    fn sample_finding(
+        category: FindingCategory,
+        severity: Severity,
+        suggestion: Option<&str>,
+    ) -> ValidatedFinding {
         ValidatedFinding {
             path: "src/billing.rs".to_string(),
             line: 42,
@@ -379,7 +383,10 @@ mod tests {
         let advice = build_fix_advice(&finding, &FixAdvisorConfig::default(), "es");
         assert_eq!(advice.complexity, FixComplexity::Medium);
         assert_eq!(advice.options.len(), 3);
-        assert!(advice.options.iter().any(|o| o.is_local && o.estimated_cost_usd == 0.0));
+        assert!(advice
+            .options
+            .iter()
+            .any(|o| o.is_local && o.estimated_cost_usd == 0.0));
         assert!(advice.prompt.contains("src/billing.rs"));
         assert!(advice.prompt.contains("qty = 0"));
 
