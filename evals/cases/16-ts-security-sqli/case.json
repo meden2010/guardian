@@ -1,0 +1,15 @@
+{
+  "id": "16-ts-security-sqli",
+  "kind": "bug",
+  "language": "typescript",
+  "pr_title": "feat: add user email lookup query",
+  "pr_description": "Lookup account by email parameter.",
+  "expected_findings": [
+    {
+      "path": "src/users.ts",
+      "line_start": 2,
+      "line_end": 3,
+      "description": "SQL injection via unsanitized string interpolation in query"
+    }
+  ]
+}

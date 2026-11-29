@@ -1,0 +1,15 @@
+{
+  "id": "18-py-error-swallowed",
+  "kind": "bug",
+  "language": "python",
+  "pr_title": "fix: avoid crashing on payment charge",
+  "pr_description": "Catch exceptions when charging card.",
+  "expected_findings": [
+    {
+      "path": "src/payments.py",
+      "line_start": 4,
+      "line_end": 6,
+      "description": "Swallowed payment exception returns True (false success)"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+diff --git a/migrations/20261129_add_tenant.sql b/migrations/20261129_add_tenant.sql
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/migrations/20261129_add_tenant.sql
+@@ -0,0 +1,2 @@
++ALTER TABLE invoices ADD COLUMN tenant_id UUID NOT NULL;
++CREATE INDEX idx_invoices_tenant ON invoices (tenant_id);

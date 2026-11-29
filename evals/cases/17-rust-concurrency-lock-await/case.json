@@ -1,0 +1,15 @@
+{
+  "id": "17-rust-concurrency-lock-await",
+  "kind": "bug",
+  "language": "rust",
+  "pr_title": "feat: flush cache while holding mutex guard",
+  "pr_description": "Synchronize remote flush with cache lock.",
+  "expected_findings": [
+    {
+      "path": "src/cache.rs",
+      "line_start": 3,
+      "line_end": 5,
+      "description": "std::sync::MutexGuard held across .await causes deadlock/Send error"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+version: 1
+language: es
+review:
+  min_severity: medium
+  max_comments: 6
+  skip_drafts: true
+  skip_bots: true
+  ignore_paths:
+    - "assets/**"
+    - "evals/tmp/**"
+    - "Cargo.lock"
+limits:
+  max_files: 30
+rules:
+  - id: base-sha-only
+    text: "Repository configuration and skills must always be loaded from base_sha, never from the PR head."
+  - id: redact-before-external
+    text: "Always redact secrets before sending untrusted PR content to an LLM or publishing error messages."
+behavior:
+  suggestions: true
+  fail_on_error: false

@@ -263,6 +263,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             max_files: args.max_files,
             no_suggestions: args.no_suggestions,
             fail_on_error: false,
+            deep: false,
         },
         in_flight: Arc::new(Mutex::new(HashMap::new())),
     };
@@ -406,6 +407,8 @@ async fn dispatch_pr_review(
     execute_review_with_token(
         ReviewExecutionParams {
             diff_file: None,
+            staged: false,
+            base: None,
             pr: Some(pr_spec.to_string()),
             base_url: state.llm_base_url.clone(),
             model: Some(state.model.clone()),
@@ -477,6 +480,7 @@ mod tests {
                 max_files: None,
                 no_suggestions: false,
                 fail_on_error: false,
+                deep: false,
             },
             in_flight: Arc::new(Mutex::new(HashMap::new())),
         };

@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use crate::diff::{DiffMatch, ParsedDiff};
 use crate::fingerprint::{compute_fingerprint, format_fp_marker};
 use crate::types::{
-    DropReason, DroppedFinding, FilterTrace, LlmFinding, ReviewConfig, ReviewStatus, Severity,
-    SkipFileReason, ValidatedFinding,
+    DropReason, DroppedFinding, FilterTrace, LlmFinding, PrCollision, ReviewConfig, ReviewStatus,
+    Severity, SkipFileReason, ValidatedFinding,
 };
 
 pub const SUMMARY_MARKER: &str = "<!-- guardian:summary:v1 -->";
@@ -21,6 +21,7 @@ pub struct SummaryReport<'a> {
     pub skipped_files: &'a [(String, SkipFileReason)],
     pub inline_findings: &'a [ValidatedFinding],
     pub fallback_findings: &'a [ValidatedFinding],
+    pub pr_collisions: &'a [PrCollision],
     pub deduplicated_count: usize,
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
@@ -91,7 +92,7 @@ pub fn filter_findings(
         }
 
         // Stage 3: Category & severity gate.
-        if !cand.category.is_allowed_in_v1() {
+        if !cand.category.is_allowed(&config.enabled_categories) {
             trace.dropped_category_or_severity += 1;
             trace.drops.push(DroppedFinding {
                 path: cand.path,
@@ -292,11 +293,26 @@ fn significant_words(s: &str) -> HashSet<String> {
 
 /// Formats an individual inline PR comment using GitHub-native Markdown alerts and a hidden fingerprint marker.
 /// Emits a native 1-click ```` ```suggestion ```` block only when `suggestions_enabled` is true and
-/// the suggestion passes range & code-safety validation.
+/// the suggestion passes range & code-safety validation, plus the default Fix Advisor.
 pub fn format_inline_comment(
     finding: &ValidatedFinding,
     language: &str,
     suggestions_enabled: bool,
+) -> String {
+    format_inline_comment_with_advisor(
+        finding,
+        language,
+        suggestions_enabled,
+        Some(&crate::types::FixAdvisorConfig::default()),
+    )
+}
+
+/// Formats an individual inline PR comment with an optional configurable Fix Advisor block.
+pub fn format_inline_comment_with_advisor(
+    finding: &ValidatedFinding,
+    language: &str,
+    suggestions_enabled: bool,
+    fix_advisor: Option<&crate::types::FixAdvisorConfig>,
 ) -> String {
     let is_es = is_spanish(language);
     let (alert, sev_icon, sev_label) = match finding.severity {
@@ -364,6 +380,13 @@ pub fn format_inline_comment(
                 "\n<details>\n<summary>{suggestion_label}</summary>\n\n```\n{trimmed}\n```\n\n</details>\n"
             ));
         }
+    }
+
+    if let Some(advisor_cfg) = fix_advisor.filter(|c| c.enabled) {
+        let advice = crate::fix_advisor::build_fix_advice(finding, advisor_cfg, language);
+        body.push_str(&crate::fix_advisor::render_fix_advisor_markdown(
+            &advice, language,
+        ));
     }
 
     body.push('\n');
@@ -552,8 +575,27 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
 
     let severity_block = if total > 0 {
         let sev_label = if is_es { "Severidad" } else { "Severity" };
+        let all_findings: Vec<ValidatedFinding> = report
+            .inline_findings
+            .iter()
+            .chain(report.fallback_findings.iter())
+            .cloned()
+            .collect();
+        let (est_tokens, est_usd) = crate::fix_advisor::estimate_total_fix_cost(
+            &all_findings,
+            &crate::types::FixAdvisorConfig::default(),
+            report.language,
+        );
+        let cost_str = crate::fix_advisor::format_cost_usd(est_usd, false, is_es);
+        let fix_est_line = if is_es {
+            format!(
+                "> **Costo estimado de corrección (IA):** ~{est_tokens} tokens · {cost_str}\n"
+            )
+        } else {
+            format!("> **Estimated AI fix cost:** ~{est_tokens} tokens · {cost_str}\n")
+        };
         format!(
-            ">\n> **{sev_label}:** 🔴 Critical: **{crit}** · 🟠 High: **{high}** · 🟣 Medium: **{med}** · 🔵 Low: **{low}**\n"
+            ">\n> **{sev_label}:** 🔴 Critical: **{crit}** · 🟠 High: **{high}** · 🟣 Medium: **{med}** · 🔵 Low: **{low}**\n{fix_est_line}"
         )
     } else {
         String::new()
@@ -615,12 +657,56 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
         String::new()
     };
 
+    let impact_block = if !report.reviewed_files.is_empty() {
+        let areas = summarize_impact_areas(report.reviewed_files);
+        let area_label = if is_es {
+            "Áreas impactadas"
+        } else {
+            "Impacted areas"
+        };
+        format!(">\n> **{area_label}:** {}\n", areas.join(" · "))
+    } else {
+        String::new()
+    };
+
+    let collision_block = if !report.pr_collisions.is_empty() {
+        let heading = if is_es {
+            "⚠️ **Posible colisión con PRs abiertos:**"
+        } else {
+            "⚠️ **Potential overlap with open PRs:**"
+        };
+        let mut buf = format!(">\n> {heading}\n");
+        for col in report.pr_collisions.iter().take(5) {
+            let files = col
+                .overlapping_files
+                .iter()
+                .take(4)
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let extra = if col.overlapping_files.len() > 4 {
+                format!(" (+{})", col.overlapping_files.len() - 4)
+            } else {
+                String::new()
+            };
+            buf.push_str(&format!(
+                "> - **#{}** (*{}*): {files}{extra}\n",
+                col.pr_number, col.pr_title
+            ));
+        }
+        buf
+    } else {
+        String::new()
+    };
+
     let mut out = format!(
         "{SUMMARY_MARKER}\n\
          > [!{alert}]\n\
          > ### {title}\n\
          >\n\
          > {headline}\n\
+         {impact_block}\
+         {collision_block}\
          {severity_block}\
          >\n\
          > <details>\n\
@@ -736,6 +822,27 @@ fn has_concrete_scenario(scenario: &str) -> bool {
 
 fn is_spanish(language: &str) -> bool {
     language.trim().to_ascii_lowercase().starts_with("es")
+}
+
+/// Groups reviewed file paths by top-level directory/module for a compact impact overview.
+fn summarize_impact_areas(paths: &[String]) -> Vec<String> {
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for path in paths {
+        let mut parts = path.split('/');
+        let first = parts.next().unwrap_or("");
+        let area = match parts.next() {
+            Some(second) if first == "crates" || first == "packages" || first == "apps" => {
+                format!("{first}/{second}")
+            }
+            Some(_) => first.to_string(),
+            None => "root".to_string(),
+        };
+        *counts.entry(area).or_insert(0) += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(area, n)| format!("`{area}` ({n})"))
+        .collect()
 }
 
 fn quote_multiline(text: &str) -> String {
@@ -882,12 +989,19 @@ diff --git a/src/lib.rs b/src/lib.rs
         let reviewed = vec!["src/billing.ts".to_string()];
         let skipped = vec![("Cargo.lock".to_string(), SkipFileReason::Lockfile)];
 
+        let collisions = vec![PrCollision {
+            pr_number: 42,
+            pr_title: "feat/billing-v2".into(),
+            overlapping_files: vec!["src/billing.ts".into()],
+        }];
+
         let summary = format_enriched_pr_summary(&SummaryReport {
             status: &ReviewStatus::ReviewedWithFindings,
             reviewed_files: &reviewed,
             skipped_files: &skipped,
             inline_findings: &[finding],
             fallback_findings: &[],
+            pr_collisions: &collisions,
             deduplicated_count: 2,
             resolved_threads_count: 1,
             model_name: "qwen2.5-coder:7b",
@@ -896,6 +1010,10 @@ diff --git a/src/lib.rs b/src/lib.rs
 
         assert!(summary.starts_with(SUMMARY_MARKER));
         assert!(summary.contains("🔴 Critical: **1**"));
+        assert!(summary.contains("Áreas impactadas"));
+        assert!(summary.contains("Posible colisión con PRs abiertos"));
+        assert!(summary.contains("**#42**"));
+        assert!(summary.contains("Costo estimado de corrección"));
         assert!(summary.contains("**Duplicados omitidos** | 2"));
         assert!(summary.contains("**Hilos resueltos respetados** | 1"));
         assert!(summary.contains("📂 Archivos revisados (1)"));

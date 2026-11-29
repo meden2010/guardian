@@ -5,11 +5,13 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use guardian_core::filter::{
-    format_enriched_pr_summary, format_inline_comment, format_processing_summary, SummaryReport,
-    SUMMARY_MARKER,
+    format_enriched_pr_summary, format_inline_comment_with_advisor, format_processing_summary,
+    SummaryReport, SUMMARY_MARKER,
 };
 use guardian_core::fingerprint::extract_fingerprints;
-use guardian_core::types::{PrMetadata, ReviewStatus, SkipFileReason, ValidatedFinding};
+use guardian_core::types::{
+    FixAdvisorConfig, PrCollision, PrMetadata, ReviewStatus, SkipFileReason, ValidatedFinding,
+};
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -23,11 +25,13 @@ pub struct PublishReviewParams<'a> {
     pub skipped_files: &'a [(String, SkipFileReason)],
     pub inline_findings: &'a [ValidatedFinding],
     pub fallback_findings: &'a [ValidatedFinding],
+    pub pr_collisions: &'a [PrCollision],
     pub deduplicated_count: usize,
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
     pub language: &'a str,
     pub suggestions_enabled: bool,
+    pub fix_advisor: Option<&'a FixAdvisorConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +96,8 @@ pub struct PullRequestInfo {
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitRefSha {
     pub sha: String,
+    #[serde(rename = "ref", default)]
+    pub ref_name: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -565,12 +571,100 @@ impl GitHubClient {
             skipped_files: &[],
             inline_findings: &[],
             fallback_findings: &[],
+            pr_collisions: &[],
             deduplicated_count: 0,
             resolved_threads_count: 0,
             model_name,
             language,
         });
         let _ = self.upsert_summary_comment(pr, &md).await;
+    }
+
+    /// Checks up to 15 open non-draft PRs targeting `base_ref` for overlapping modified files (Level 1 collision check).
+    /// Degrades gracefully to an empty list on any API error.
+    pub async fn fetch_open_pr_collisions(
+        &self,
+        pr: &PrRef,
+        base_ref: &str,
+        reviewed_paths: &[String],
+    ) -> Vec<PrCollision> {
+        if reviewed_paths.is_empty() {
+            return Vec::new();
+        }
+        let target_set: HashSet<&str> = reviewed_paths.iter().map(String::as_str).collect();
+        let list_url = format!(
+            "{}/repos/{}/{}/pulls?state=open&base={}&per_page=15",
+            self.api_base, pr.owner, pr.repo, base_ref
+        );
+        let Ok(resp) = self
+            .http
+            .get(&list_url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+
+        #[derive(Deserialize)]
+        struct OpenPrItem {
+            number: u64,
+            #[serde(default)]
+            title: String,
+            #[serde(default)]
+            draft: bool,
+        }
+        #[derive(Deserialize)]
+        struct PrFileItem {
+            filename: String,
+        }
+
+        let open_prs: Vec<OpenPrItem> = resp.json().await.unwrap_or_default();
+        let mut collisions = Vec::new();
+
+        for other in open_prs {
+            if other.number == pr.number || other.draft {
+                continue;
+            }
+            let files_url = format!(
+                "{}/repos/{}/{}/pulls/{}/files?per_page=100",
+                self.api_base, pr.owner, pr.repo, other.number
+            );
+            let Ok(f_resp) = self
+                .http
+                .get(&files_url)
+                .header(USER_AGENT, "guardian-pr-reviewer")
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .send()
+                .await
+            else {
+                continue;
+            };
+            if !f_resp.status().is_success() {
+                continue;
+            }
+            let files: Vec<PrFileItem> = f_resp.json().await.unwrap_or_default();
+            let overlapping: Vec<String> = files
+                .into_iter()
+                .map(|f| f.filename)
+                .filter(|f| target_set.contains(f.as_str()))
+                .collect();
+            if !overlapping.is_empty() {
+                collisions.push(PrCollision {
+                    pr_number: other.number,
+                    pr_title: other.title,
+                    overlapping_files: overlapping,
+                });
+            }
+        }
+
+        collisions
     }
 
     /// Atomically publishes inline review comments + upserts the single fixed summary comment.
@@ -606,7 +700,12 @@ impl GitHubClient {
                     path: &f.path,
                     line: f.line,
                     side: "RIGHT",
-                    body: format_inline_comment(f, params.language, params.suggestions_enabled),
+                    body: format_inline_comment_with_advisor(
+                        f,
+                        params.language,
+                        params.suggestions_enabled,
+                        params.fix_advisor,
+                    ),
                 })
                 .collect();
 
@@ -659,6 +758,7 @@ impl GitHubClient {
             skipped_files: params.skipped_files,
             inline_findings: effective_inline,
             fallback_findings: &combined_fallback,
+            pr_collisions: params.pr_collisions,
             deduplicated_count: params.deduplicated_count,
             resolved_threads_count: params.resolved_threads_count,
             model_name: params.model_name,
@@ -895,11 +995,13 @@ mod tests {
                     skipped_files: &[],
                     inline_findings: &[],
                     fallback_findings: &[],
+                    pr_collisions: &[],
                     deduplicated_count: 0,
                     resolved_threads_count: 0,
                     model_name: "qwen2.5-coder:14b",
                     language: "es",
                     suggestions_enabled: true,
+                    fix_advisor: None,
                 },
             )
             .await
@@ -1019,11 +1121,13 @@ mod tests {
                     skipped_files: &[],
                     inline_findings: &[finding],
                     fallback_findings: &[],
+                    pr_collisions: &[],
                     deduplicated_count: 0,
                     resolved_threads_count: 0,
                     model_name: "qwen2.5-coder:14b",
                     language: "es",
                     suggestions_enabled: true,
+                    fix_advisor: None,
                 },
             )
             .await

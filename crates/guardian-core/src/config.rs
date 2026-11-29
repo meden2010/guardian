@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::redact::redact_secrets;
-use crate::types::{ReviewConfig, Severity, TeamRule};
+use crate::types::{FindingCategory, ModelPriceProfile, ReviewConfig, Severity, TeamRule};
 
 const MAX_RULES: usize = 10;
 const MAX_RULES_CHARS: usize = 2_000;
@@ -35,6 +35,8 @@ pub struct RepoConfigFile {
     pub rules: Vec<TeamRule>,
     #[serde(default)]
     pub behavior: RepoBehaviorSection,
+    #[serde(default)]
+    pub fix_advisor: RepoFixAdvisorSection,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +46,8 @@ pub struct RepoReviewSection {
     pub ignore_paths: Option<Vec<String>>,
     pub skip_drafts: Option<bool>,
     pub skip_bots: Option<bool>,
+    pub categories: Option<Vec<FindingCategory>>,
+    pub deep: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,6 +59,13 @@ pub struct RepoLimitsSection {
 pub struct RepoBehaviorSection {
     pub fail_on_error: Option<bool>,
     pub suggestions: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RepoFixAdvisorSection {
+    pub enabled: Option<bool>,
+    pub pricing_version: Option<String>,
+    pub models: Option<Vec<ModelPriceProfile>>,
 }
 
 #[derive(Debug, Clone)]
@@ -109,6 +120,19 @@ pub fn apply_repo_config(base: &ReviewConfig, repo: &RepoConfigFile) -> ReviewCo
     if let Some(skip_b) = repo.review.skip_bots {
         cfg.skip_bots = skip_b;
     }
+    if let Some(cats) = &repo.review.categories {
+        let filtered: Vec<FindingCategory> = cats
+            .iter()
+            .copied()
+            .filter(|c| !matches!(c, FindingCategory::Other))
+            .collect();
+        if !filtered.is_empty() {
+            cfg.enabled_categories = filtered;
+        }
+    }
+    if let Some(deep) = repo.review.deep {
+        cfg.deep = deep;
+    }
     if let Some(max_f) = repo.limits.max_files {
         cfg.max_files = max_f;
     }
@@ -121,6 +145,19 @@ pub fn apply_repo_config(base: &ReviewConfig, repo: &RepoConfigFile) -> ReviewCo
     if let Some(sugg) = repo.behavior.suggestions {
         cfg.suggestions_enabled = sugg;
     }
+    if let Some(fa_enabled) = repo.fix_advisor.enabled {
+        cfg.fix_advisor.enabled = fa_enabled;
+    }
+    if let Some(pv) = &repo.fix_advisor.pricing_version {
+        if !pv.trim().is_empty() {
+            cfg.fix_advisor.pricing_version = pv.trim().to_string();
+        }
+    }
+    if let Some(models) = &repo.fix_advisor.models {
+        if !models.is_empty() {
+            cfg.fix_advisor.models = models.clone();
+        }
+    }
     cfg
 }
 
@@ -131,7 +168,14 @@ fn collect_unknown_key_warnings(val: &serde_yaml::Value) -> Vec<String> {
     };
 
     let known_top = [
-        "version", "language", "review", "limits", "models", "rules", "behavior",
+        "version",
+        "language",
+        "review",
+        "limits",
+        "models",
+        "rules",
+        "behavior",
+        "fix_advisor",
     ];
     for (k, v) in map {
         if let Some(key_str) = k.as_str() {
@@ -149,6 +193,8 @@ fn collect_unknown_key_warnings(val: &serde_yaml::Value) -> Vec<String> {
                         "ignore_paths",
                         "skip_drafts",
                         "skip_bots",
+                        "categories",
+                        "deep",
                     ],
                     &mut warnings,
                 );
@@ -164,6 +210,13 @@ fn collect_unknown_key_warnings(val: &serde_yaml::Value) -> Vec<String> {
                     v,
                     "behavior",
                     &["fail_on_error", "suggestions"],
+                    &mut warnings,
+                );
+            } else if key_str == "fix_advisor" {
+                check_nested_keys(
+                    v,
+                    "fix_advisor",
+                    &["enabled", "pricing_version", "models"],
                     &mut warnings,
                 );
             }

@@ -1,0 +1,8 @@
+{
+  "id": "20-clean-error-handled",
+  "kind": "clean",
+  "language": "python",
+  "pr_title": "fix: return False and log when payment fails",
+  "pr_description": "Properly handle gateway errors.",
+  "expected_findings": []
+}

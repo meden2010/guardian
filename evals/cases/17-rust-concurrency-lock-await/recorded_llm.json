@@ -1,0 +1,15 @@
+{
+  "findings": [
+    {
+      "path": "src/cache.rs",
+      "line": 4,
+      "code_snippet": "send_remote_sync().await;",
+      "category": "concurrency",
+      "severity": "high",
+      "introduced_by_change": true,
+      "scenario": "Two async tasks call flush_entry on the same worker thread; the first yields at .await while holding std::sync::MutexGuard and deadlocks the second task.",
+      "message": "`std::sync::MutexGuard` is held across `.await`. Drop the guard before awaiting `send_remote_sync()`.",
+      "suggestion": "drop(guard);\n    send_remote_sync().await;"
+    }
+  ]
+}

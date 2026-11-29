@@ -1,0 +1,15 @@
+{
+  "findings": [
+    {
+      "path": "src/payments.py",
+      "line": 5,
+      "code_snippet": "        pass",
+      "category": "error_handling",
+      "severity": "critical",
+      "introduced_by_change": true,
+      "scenario": "gateway.charge raises CardDeclined or NetworkTimeout; exception is swallowed and charge_order returns True, marking an unpaid order as paid.",
+      "message": "Silent `except Exception: pass` swallows payment failures and returns `True`.",
+      "suggestion": "        return False"
+    }
+  ]
+}

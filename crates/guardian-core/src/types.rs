@@ -27,22 +27,115 @@ impl Severity {
 pub enum FindingCategory {
     Bug,
     EdgeCase,
+    Security,
+    Concurrency,
+    ResourceLeak,
+    Performance,
+    ErrorHandling,
+    BreakingChange,
+    RuleViolation,
     #[serde(other)]
     Other,
 }
 
 impl FindingCategory {
+    pub fn all_supported() -> Vec<Self> {
+        vec![
+            Self::Bug,
+            Self::EdgeCase,
+            Self::Security,
+            Self::Concurrency,
+            Self::ResourceLeak,
+            Self::Performance,
+            Self::ErrorHandling,
+            Self::BreakingChange,
+            Self::RuleViolation,
+        ]
+    }
+
     pub fn is_allowed_in_v1(self) -> bool {
-        matches!(self, Self::Bug | Self::EdgeCase)
+        !matches!(self, Self::Other)
+    }
+
+    pub fn is_allowed(self, enabled: &[Self]) -> bool {
+        !matches!(self, Self::Other) && enabled.contains(&self)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bug => "bug",
             Self::EdgeCase => "edge_case",
+            Self::Security => "security",
+            Self::Concurrency => "concurrency",
+            Self::ResourceLeak => "resource_leak",
+            Self::Performance => "performance",
+            Self::ErrorHandling => "error_handling",
+            Self::BreakingChange => "breaking_change",
+            Self::RuleViolation => "rule_violation",
             Self::Other => "other",
         }
     }
+}
+
+/// Pricing tier profile for Fix Advisor model recommendations (versioned defaults, overridable in `.guardian.yml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPriceProfile {
+    pub tier: String,
+    pub model: String,
+    /// USD per 1M input tokens (0.0 for local models).
+    pub input_usd_per_1m: f64,
+    /// USD per 1M output tokens (0.0 for local models).
+    pub output_usd_per_1m: f64,
+    #[serde(default)]
+    pub is_local: bool,
+}
+
+/// Configuration for the deterministic Fix Advisor (prompt + 3 model options + estimated cost).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FixAdvisorConfig {
+    pub enabled: bool,
+    pub pricing_version: String,
+    pub models: Vec<ModelPriceProfile>,
+}
+
+impl Default for FixAdvisorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pricing_version: "2026-11".to_string(),
+            models: vec![
+                ModelPriceProfile {
+                    tier: "fast".to_string(),
+                    model: "gpt-4o-mini".to_string(),
+                    input_usd_per_1m: 0.15,
+                    output_usd_per_1m: 0.60,
+                    is_local: false,
+                },
+                ModelPriceProfile {
+                    tier: "balanced".to_string(),
+                    model: "claude-sonnet-4".to_string(),
+                    input_usd_per_1m: 3.00,
+                    output_usd_per_1m: 15.00,
+                    is_local: false,
+                },
+                ModelPriceProfile {
+                    tier: "local".to_string(),
+                    model: "qwen2.5-coder:7b (Ollama)".to_string(),
+                    input_usd_per_1m: 0.0,
+                    output_usd_per_1m: 0.0,
+                    is_local: true,
+                },
+            ],
+        }
+    }
+}
+
+/// Another open PR targeting the same base branch that modifies overlapping files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrCollision {
+    pub pr_number: u64,
+    pub pr_title: String,
+    pub overlapping_files: Vec<String>,
 }
 
 /// Optional repository-specific rule declared in `.guardian.yml`.
@@ -65,6 +158,9 @@ pub struct ReviewConfig {
     pub skip_bots: bool,
     pub fail_on_error: bool,
     pub suggestions_enabled: bool,
+    pub enabled_categories: Vec<FindingCategory>,
+    pub deep: bool,
+    pub fix_advisor: FixAdvisorConfig,
     pub rules: Vec<TeamRule>,
 }
 
@@ -80,6 +176,9 @@ impl Default for ReviewConfig {
             skip_bots: true,
             fail_on_error: false,
             suggestions_enabled: true,
+            enabled_categories: FindingCategory::all_supported(),
+            deep: false,
+            fix_advisor: FixAdvisorConfig::default(),
             rules: Vec::new(),
         }
     }

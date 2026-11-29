@@ -1,0 +1,15 @@
+{
+  "findings": [
+    {
+      "path": "migrations/20261129_add_tenant.sql",
+      "line": 1,
+      "code_snippet": "ALTER TABLE invoices ADD COLUMN tenant_id UUID NOT NULL;",
+      "category": "breaking_change",
+      "severity": "high",
+      "introduced_by_change": true,
+      "scenario": "Running this migration on a production `invoices` table with existing rows fails immediately because `tenant_id` is NOT NULL with no DEFAULT value.",
+      "message": "Adding a `NOT NULL` column without a `DEFAULT` fails on non-empty tables. Add it nullable first, backfill, then apply `NOT NULL`.",
+      "suggestion": "ALTER TABLE invoices ADD COLUMN tenant_id UUID;"
+    }
+  ]
+}

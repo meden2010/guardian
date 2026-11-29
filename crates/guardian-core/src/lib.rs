@@ -9,13 +9,18 @@ pub mod config;
 pub mod diff;
 pub mod filter;
 pub mod fingerprint;
+pub mod fix_advisor;
 pub mod prompt;
 pub mod redact;
+pub mod skills;
 pub mod types;
 
 use std::collections::{HashMap, HashSet};
 
-use ast_context::{extract_file_context, render_contexts_for_prompt};
+use ast_context::{
+    detect_paired_tests, extract_cross_file_definitions, extract_file_context,
+    extract_referenced_symbols, render_contexts_for_prompt, render_cross_file_definitions,
+};
 use diff::{parse_unified_diff, DiffLineKind, ParsedDiff};
 use filter::{filter_findings, format_enriched_pr_summary, FilteredReview, SummaryReport};
 use prompt::{build_review_prompt, BuiltPrompt};
@@ -41,6 +46,9 @@ pub enum PreparedDiff {
         parsed_diff: ParsedDiff,
         prompt: BuiltPrompt,
         ast_context_files: usize,
+        redacted_metadata: PrMetadata,
+        annotated_diff: String,
+        rendered_file_context: Option<String>,
     },
 }
 
@@ -105,10 +113,46 @@ pub fn prepare_review_with_context(
     }
 
     let ast_context_files = extracted_contexts.len();
-    let rendered_ctx = if extracted_contexts.is_empty() {
+    let mut combined_ctx = String::new();
+    if !extracted_contexts.is_empty() {
+        combined_ctx.push_str(&render_contexts_for_prompt(&extracted_contexts));
+    }
+
+    // 1-level cross-file symbol definition resolution across provided repo files.
+    let reviewed_paths: Vec<String> = parsed_diff.files.iter().map(|f| f.path.clone()).collect();
+    let diff_path_set: HashSet<String> = reviewed_paths.iter().cloned().collect();
+    let symbols = extract_referenced_symbols(&redacted_diff);
+    if !symbols.is_empty() && file_sources.len() > diff_path_set.len() {
+        let redacted_repo: HashMap<String, String> = file_sources
+            .iter()
+            .filter(|(p, _)| !diff_path_set.contains(*p))
+            .map(|(p, s)| (p.clone(), redact_secrets(s)))
+            .collect();
+        let cross_defs = extract_cross_file_definitions(&symbols, &redacted_repo, &diff_path_set);
+        if !cross_defs.is_empty() {
+            combined_ctx.push_str(&render_cross_file_definitions(&cross_defs));
+        }
+    }
+
+    // Paired test file detection in the PR.
+    let all_pr_paths: Vec<String> = reviewed_paths
+        .iter()
+        .cloned()
+        .chain(parsed_diff.skipped_files.iter().map(|(p, _)| p.clone()))
+        .collect();
+    let paired_tests = detect_paired_tests(&reviewed_paths, &all_pr_paths);
+    if !paired_tests.is_empty() {
+        combined_ctx.push_str("=== Related Test Files Modified in PR ===\n");
+        for t in &paired_tests {
+            combined_ctx.push_str(&format!("- {t}\n"));
+        }
+        combined_ctx.push('\n');
+    }
+
+    let rendered_ctx = if combined_ctx.trim().is_empty() {
         None
     } else {
-        Some(render_contexts_for_prompt(&extracted_contexts))
+        Some(combined_ctx)
     };
 
     let annotated = parsed_diff.render_for_prompt();
@@ -117,6 +161,9 @@ pub fn prepare_review_with_context(
         parsed_diff,
         prompt,
         ast_context_files,
+        redacted_metadata: redacted_meta,
+        annotated_diff: annotated,
+        rendered_file_context: rendered_ctx,
     }
 }
 
@@ -148,6 +195,7 @@ pub fn finalize_review(
         skipped_files: &parsed_diff.skipped_files,
         inline_findings: &filtered.inline_findings,
         fallback_findings: &filtered.summary_fallback_findings,
+        pr_collisions: &[],
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: 0,
         model_name,

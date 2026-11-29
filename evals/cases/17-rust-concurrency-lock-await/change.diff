@@ -1,0 +1,10 @@
+diff --git a/src/cache.rs b/src/cache.rs
+index 1111111..2222222 100644
+--- a/src/cache.rs
++++ b/src/cache.rs
+@@ -1,4 +1,6 @@
+ pub async fn flush_entry(state: &std::sync::Mutex<Vec<String>>, key: String) {
+     let mut guard = state.lock().unwrap();
++    guard.push(key);
++    send_remote_sync().await;
+ }

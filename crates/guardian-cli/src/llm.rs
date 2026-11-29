@@ -186,7 +186,7 @@ impl OpenAiCompatibleClient {
         };
 
         let mut attempt = 0u32;
-        let max_retries = 2u32;
+        let max_retries = 3u32;
 
         loop {
             let mut req = self.http.post(&url).json(&body);
@@ -225,7 +225,7 @@ impl OpenAiCompatibleClient {
                     .unwrap_or_else(|| 400 * (1u64 << attempt));
                 attempt += 1;
                 tracing::warn!(%status, attempt, retry_after_ms, "Transient LLM HTTP error; backing off");
-                tokio::time::sleep(Duration::from_millis(retry_after_ms.min(5_000))).await;
+                tokio::time::sleep(Duration::from_millis(retry_after_ms.min(10_000))).await;
                 continue;
             }
 
