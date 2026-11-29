@@ -1,6 +1,7 @@
 pub mod eval;
 pub mod github;
 pub mod llm;
+pub mod orchestrator;
 pub mod serve;
 
 use std::collections::{HashMap, HashSet};
@@ -14,8 +15,12 @@ use github::{GitHubClient, PrRef, PublishOutcome, PublishReviewParams};
 use guardian_core::ast_context::SupportedLanguage;
 use guardian_core::config::{apply_repo_config, parse_repo_config};
 use guardian_core::diff::parse_unified_diff;
-use guardian_core::filter::{format_enriched_pr_summary, SummaryReport};
-use guardian_core::types::{LlmReviewOutput, PrMetadata, ReviewConfig, ReviewStatus, Severity};
+use guardian_core::filter::{
+    format_enriched_pr_summary, format_inline_comment_with_advisor, SummaryReport,
+};
+use guardian_core::types::{
+    LlmReviewOutput, PrCollision, PrMetadata, ReviewConfig, ReviewStatus, Severity,
+};
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
 use llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig, TokenUsage};
 
@@ -51,11 +56,23 @@ impl From<CliSeverity> for Severity {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Review a GitHub Pull Request or a local unified diff file
+    /// Review a GitHub Pull Request or local git changes (`--staged`, `--base`, `--diff-file`)
     Review {
         /// Local unified diff path (for offline / dry-run testing)
         #[arg(long)]
         diff_file: Option<PathBuf>,
+
+        /// Review staged local git changes (`git diff --staged`)
+        #[arg(long)]
+        staged: bool,
+
+        /// Review local git changes against a base ref (`git diff <BASE>...HEAD`)
+        #[arg(long)]
+        base: Option<String>,
+
+        /// Enable deep multi-agent analysis (overrides `.guardian.yml` `review.deep`)
+        #[arg(long, env = "GUARDIAN_DEEP")]
+        deep: bool,
 
         /// GitHub PR (`owner/repo#123` or URL). Auto-detected in GitHub Actions if omitted.
         #[arg(long, env = "GUARDIAN_PR")]
@@ -314,10 +331,13 @@ pub struct CliConfigOverrides {
     pub max_files: Option<usize>,
     pub no_suggestions: bool,
     pub fail_on_error: bool,
+    pub deep: bool,
 }
 
 pub struct ReviewExecutionParams {
     pub diff_file: Option<PathBuf>,
+    pub staged: bool,
+    pub base: Option<String>,
     pub pr: Option<String>,
     pub base_url: String,
     pub model: Option<String>,
@@ -366,12 +386,18 @@ fn resolve_effective_config(
     if overrides.fail_on_error {
         cfg.fail_on_error = true;
     }
+    if overrides.deep {
+        cfg.deep = true;
+    }
     Ok(cfg)
 }
 
 async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result<()> {
     let Commands::Review {
         diff_file,
+        staged,
+        base,
+        deep,
         pr,
         base_url,
         model,
@@ -397,6 +423,8 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
     execute_review_with_token(
         ReviewExecutionParams {
             diff_file,
+            staged,
+            base,
             pr,
             base_url,
             model,
@@ -409,6 +437,7 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
                 max_files,
                 no_suggestions,
                 fail_on_error,
+                deep,
             },
             local_config_path,
             timeout_secs,
@@ -429,6 +458,8 @@ pub async fn execute_review_with_token(
 ) -> Result<()> {
     let ReviewExecutionParams {
         diff_file,
+        staged,
+        base,
         pr,
         base_url,
         model,
@@ -456,7 +487,7 @@ pub async fn execute_review_with_token(
         }
     };
 
-    // Resolve input source: `--diff-file` (local) vs `--pr` / GitHub Actions event.
+    // Resolve input source: local (`--diff-file` / `--staged` / `--base`) vs `--pr` / GitHub Actions event.
     let (
         raw_diff,
         metadata,
@@ -465,19 +496,63 @@ pub async fn execute_review_with_token(
         existing_fps,
         resolved_threads,
         file_sources,
+        pr_collisions,
+        base_repo_skills,
         gh_ctx,
-    ) = if let Some(path) = diff_file {
-        let content = fs::read_to_string(&path)
-            .with_context(|| format!("failed reading diff file `{}`", path.display()))?;
+    ) = if diff_file.is_some() || staged || base.is_some() {
+        let content = if let Some(path) = diff_file {
+            fs::read_to_string(&path)
+                .with_context(|| format!("failed reading diff file `{}`", path.display()))?
+        } else {
+            run_local_git_diff(staged, base.as_deref())?
+        };
         let (repo_yaml, src_label) = if let Some(cfg_path) = &local_config_path {
             let raw = fs::read_to_string(cfg_path)
                 .with_context(|| format!("failed reading config file `{}`", cfg_path.display()))?;
             (Some(raw), cfg_path.display().to_string())
+        } else if Path::new(".guardian.yml").is_file() {
+            let raw = fs::read_to_string(".guardian.yml")
+                .context("failed reading local `.guardian.yml`")?;
+            (Some(raw), ".guardian.yml (local)".to_string())
         } else {
             (None, "defaults".to_string())
         };
         let config = resolve_effective_config(repo_yaml.as_deref(), &overrides)?;
         *effective_fail_on_error = config.fail_on_error;
+
+        // Load local working-tree files for AST context (best effort).
+        let preview_parsed = parse_unified_diff(&content, &config);
+        let mut sources: HashMap<String, String> = HashMap::new();
+        for file in preview_parsed.files.iter().take(20) {
+            if SupportedLanguage::from_path(&file.path).is_some() {
+                if let Ok(src) = fs::read_to_string(&file.path) {
+                    sources.insert(file.path.clone(), src);
+                }
+            }
+        }
+
+        let mut local_skills: Vec<(String, String)> = Vec::new();
+        if let Ok(agents_md) = fs::read_to_string("AGENTS.md") {
+            local_skills.push(("AGENTS.md".to_string(), agents_md));
+        }
+        if let Ok(entries) = fs::read_dir(".guardian/skills") {
+            let mut paths: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|de| de.path()))
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+                .collect();
+            paths.sort();
+            for p in paths.into_iter().take(5) {
+                if let Ok(body) = fs::read_to_string(&p) {
+                    let name = p
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("skill.md")
+                        .to_string();
+                    local_skills.push((name, body));
+                }
+            }
+        }
+
         (
             content,
             PrMetadata::default(),
@@ -485,7 +560,9 @@ pub async fn execute_review_with_token(
             src_label,
             HashSet::new(),
             0usize,
-            HashMap::new(),
+            sources,
+            Vec::new(),
+            local_skills,
             None,
         )
     } else {
@@ -558,6 +635,27 @@ pub async fn execute_review_with_token(
             }
         }
 
+        let preview_paths: Vec<String> = preview_parsed
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        let collisions: Vec<PrCollision> = if !pr_info.base.ref_name.is_empty() {
+            gh.fetch_open_pr_collisions(&pr_ref, &pr_info.base.ref_name, &preview_paths)
+                .await
+        } else {
+            Vec::new()
+        };
+
+        // Security invariant: ALWAYS read repo skills (`AGENTS.md`) from `base.sha`, NEVER from PR `head.sha`.
+        let mut base_skills: Vec<(String, String)> = Vec::new();
+        if let Ok(Some(agents_md)) = gh
+            .fetch_file_at_ref(&pr_ref, "AGENTS.md", &pr_info.base.sha)
+            .await
+        {
+            base_skills.push(("AGENTS.md".to_string(), agents_md));
+        }
+
         (
             diff_text,
             pr_info.to_metadata(),
@@ -566,12 +664,21 @@ pub async fn execute_review_with_token(
             existing.fingerprints,
             existing.resolved_threads,
             sources,
+            collisions,
+            base_skills,
             Some((gh, pr_ref, head_sha, check_run_id)),
         )
     };
 
     let prepared = prepare_review_with_context(&raw_diff, &metadata, &config, &file_sources);
-    let (parsed_diff, prompt, ast_context_files) = match prepared {
+    let (
+        parsed_diff,
+        _prompt,
+        ast_context_files,
+        redacted_metadata,
+        annotated_diff,
+        rendered_file_context,
+    ) = match prepared {
         PreparedDiff::Skip {
             status: ReviewStatus::Skipped { reason },
             parsed_diff,
@@ -595,11 +702,13 @@ pub async fn execute_review_with_token(
                                 skipped_files: &parsed_diff.skipped_files,
                                 inline_findings: &[],
                                 fallback_findings: &[],
+                                pr_collisions: &[],
                                 deduplicated_count: 0,
                                 resolved_threads_count: resolved_threads,
                                 model_name: &model_label,
                                 language: &config.language,
                                 suggestions_enabled: config.suggestions_enabled,
+                                fix_advisor: None,
                             },
                         )
                         .await;
@@ -620,7 +729,17 @@ pub async fn execute_review_with_token(
             parsed_diff,
             prompt,
             ast_context_files,
-        } => (parsed_diff, prompt, ast_context_files),
+            redacted_metadata,
+            annotated_diff,
+            rendered_file_context,
+        } => (
+            parsed_diff,
+            prompt,
+            ast_context_files,
+            redacted_metadata,
+            annotated_diff,
+            rendered_file_context,
+        ),
     };
 
     let llm_result: Result<(LlmReviewOutput, TokenUsage)> = async {
@@ -643,13 +762,34 @@ pub async fn execute_review_with_token(
                 allow_insecure_http,
                 timeout_secs,
             })?;
-            let stats = llm_client.review(&prompt.system, &prompt.user).await?;
+            let reviewed_paths_for_skills: Vec<String> =
+                parsed_diff.files.iter().map(|f| f.path.clone()).collect();
+            let skills_context = guardian_core::skills::select_and_render_skills(
+                &reviewed_paths_for_skills,
+                &annotated_diff,
+                &base_repo_skills,
+            );
+            let orch_out = orchestrator::run_orchestrated_review(
+                &llm_client,
+                &orchestrator::OrchestratorInput {
+                    metadata: &redacted_metadata,
+                    annotated_diff: &annotated_diff,
+                    file_context: rendered_file_context.as_deref(),
+                    skills_context: skills_context.as_deref(),
+                    pr_collisions: &pr_collisions,
+                    config: &config,
+                },
+            )
+            .await?;
+            for warn in &orch_out.partial_warnings {
+                eprintln!("::warning::Guardian deep review partial warning: {warn}");
+            }
             if let Some(rec_dir) = &record {
                 fs::create_dir_all(rec_dir)?;
-                let pretty = serde_json::to_string_pretty(&stats.output)?;
+                let pretty = serde_json::to_string_pretty(&orch_out.output)?;
                 fs::write(rec_dir.join("llm_response.json"), pretty)?;
             }
-            Ok((stats.output, stats.usage))
+            Ok((orch_out.output, orch_out.usage))
         }
     }
     .await;
@@ -692,6 +832,7 @@ pub async fn execute_review_with_token(
         skipped_files: &parsed_diff.skipped_files,
         inline_findings: &filtered.inline_findings,
         fallback_findings: &filtered.summary_fallback_findings,
+        pr_collisions: &pr_collisions,
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: resolved_threads,
         model_name: &model_label,
@@ -703,15 +844,19 @@ pub async fn execute_review_with_token(
         println!("{summary_md}");
         println!("Funnel: {}", filtered.trace.format_funnel());
         for f in &filtered.inline_findings {
+            let formatted = format_inline_comment_with_advisor(
+                f,
+                &config.language,
+                config.suggestions_enabled,
+                Some(&config.fix_advisor),
+            );
             println!(
-                "\n--- INLINE {}:{} [{} | {}] (fp={}) ---\n{}\nScenario: {}",
+                "\n--- INLINE {}:{} [{} | {}] (fp={}) ---\n{formatted}",
                 f.path,
                 f.line,
                 f.severity.as_str(),
                 f.category.as_str(),
                 &f.fingerprint[..15],
-                f.message,
-                f.scenario
             );
         }
     } else if let Some((gh, pr_ref, head_sha, check_run_id)) = gh_ctx {
@@ -725,11 +870,13 @@ pub async fn execute_review_with_token(
                     skipped_files: &parsed_diff.skipped_files,
                     inline_findings: &filtered.inline_findings,
                     fallback_findings: &filtered.summary_fallback_findings,
+                    pr_collisions: &pr_collisions,
                     deduplicated_count: filtered.trace.dropped_duplicate_existing,
                     resolved_threads_count: resolved_threads,
                     model_name: &model_label,
                     language: &config.language,
                     suggestions_enabled: config.suggestions_enabled,
+                    fix_advisor: Some(&config.fix_advisor),
                 },
             )
             .await?;
@@ -796,6 +943,28 @@ pub async fn execute_review_with_token(
     Ok(())
 }
 
+fn run_local_git_diff(staged: bool, base: Option<&str>) -> Result<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("diff");
+    if staged {
+        cmd.arg("--staged");
+    } else if let Some(base_ref) = base {
+        let range = format!("{base_ref}...HEAD");
+        cmd.arg(range);
+    }
+    let output = cmd
+        .output()
+        .context("ERR_GIT_DIFF: failed running `git diff`")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::bail!(
+            "ERR_GIT_DIFF: `git diff` exited non-zero: {}",
+            stderr.trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
 fn detect_pr_from_github_env() -> Result<String> {
     let repo = std::env::var("GITHUB_REPOSITORY")
         .context("neither --pr/--diff-file nor GITHUB_REPOSITORY was provided")?;
@@ -853,6 +1022,7 @@ behavior:
             max_files: None,
             no_suggestions: true,
             fail_on_error: true,
+            deep: false,
         };
 
         let effective = resolve_effective_config(Some(yaml), &overrides).expect("resolve");

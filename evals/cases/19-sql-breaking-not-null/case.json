@@ -1,0 +1,15 @@
+{
+  "id": "19-sql-breaking-not-null",
+  "kind": "bug",
+  "language": "sql",
+  "pr_title": "feat: require tenant_id on invoices",
+  "pr_description": "Add tenant_id column to invoices table.",
+  "expected_findings": [
+    {
+      "path": "migrations/20261129_add_tenant.sql",
+      "line_start": 1,
+      "line_end": 2,
+      "description": "Adding NOT NULL column without DEFAULT breaks existing rows"
+    }
+  ]
+}

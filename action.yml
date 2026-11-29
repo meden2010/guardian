@@ -58,10 +58,14 @@ inputs:
     description: "Run full pipeline without publishing comments to GitHub"
     required: false
     default: "false"
+  deep:
+    description: "Enable deep multi-agent review (parallel subagents + Critic verifier)"
+    required: false
+    default: "false"
   version:
     description: "Guardian release tag to download and verify"
     required: false
-    default: "v1.1.2"
+    default: "v1.2.0"
 
 runs:
   using: "composite"
@@ -84,6 +88,7 @@ runs:
         INPUT_NO_SUGGESTIONS: ${{ inputs.no_suggestions }}
         INPUT_FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
         INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        INPUT_DEEP: ${{ inputs.deep }}
       run: |
         set -euo pipefail
         ASSET="guardian-x86_64-unknown-linux-gnu"
@@ -107,6 +112,7 @@ runs:
         [ "${INPUT_NO_SUGGESTIONS}" = "true" ] && ARGS+=(--no-suggestions)
         [ "${INPUT_FAIL_ON_ERROR}" = "true" ] && ARGS+=(--fail-on-error)
         [ "${INPUT_DRY_RUN}" = "true" ] && ARGS+=(--dry-run)
+        [ "${INPUT_DEEP}" = "true" ] && ARGS+=(--deep)
 
         "./${ASSET}" "${ARGS[@]}"
 
@@ -128,5 +134,6 @@ runs:
         INPUT_NO_SUGGESTIONS: ${{ inputs.no_suggestions }}
         INPUT_FAIL_ON_ERROR: ${{ inputs.fail_on_error }}
         INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        INPUT_DEEP: ${{ inputs.deep }}
       run: |
-        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $ver = $env:GUARDIAN_VERSION; $asset = 'guardian-x86_64-pc-windows-msvc.exe'; $base = 'https://github.com/meden2010/guardian/releases/download/' + $ver; $dir = Join-Path $env:RUNNER_TEMP ('guardian-' + $ver); New-Item -ItemType Directory -Force -Path $dir | Out-Null; $bin = Join-Path $dir $asset; $sumFile = Join-Path $dir 'checksums.txt'; Invoke-WebRequest -Uri ($base + '/' + $asset) -OutFile $bin; Invoke-WebRequest -Uri ($base + '/checksums.txt') -OutFile $sumFile; $line = (Get-Content $sumFile | Where-Object { $_ -match (' ' + [regex]::Escape($asset) + '$') } | Select-Object -First 1); if (-not $line) { throw 'Checksum entry missing for ' + $asset }; $expected = ($line -split '\s+')[0].ToLower(); $actual = (Get-FileHash -Path $bin -Algorithm SHA256).Hash.ToLower(); if ($actual -ne $expected) { throw ('SHA-256 mismatch: expected ' + $expected + ' got ' + $actual) }; $args = @('review'); if ($env:INPUT_LANGUAGE) { $args += @('--language', $env:INPUT_LANGUAGE) }; if ($env:INPUT_MIN_SEVERITY) { $args += @('--min-severity', $env:INPUT_MIN_SEVERITY) }; if ($env:INPUT_MAX_COMMENTS) { $args += @('--max-comments', $env:INPUT_MAX_COMMENTS) }; if ($env:INPUT_MAX_FILES) { $args += @('--max-files', $env:INPUT_MAX_FILES) }; if ($env:INPUT_ALLOW_INSECURE_HTTP -eq 'true') { $args += '--allow-insecure-http' }; if ($env:INPUT_NO_SUGGESTIONS -eq 'true') { $args += '--no-suggestions' }; if ($env:INPUT_FAIL_ON_ERROR -eq 'true') { $args += '--fail-on-error' }; if ($env:INPUT_DRY_RUN -eq 'true') { $args += '--dry-run' }; & $bin @args; exit $LASTEXITCODE"
+        powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference = 'Stop'; $ver = $env:GUARDIAN_VERSION; $asset = 'guardian-x86_64-pc-windows-msvc.exe'; $base = 'https://github.com/meden2010/guardian/releases/download/' + $ver; $dir = Join-Path $env:RUNNER_TEMP ('guardian-' + $ver); New-Item -ItemType Directory -Force -Path $dir | Out-Null; $bin = Join-Path $dir $asset; $sumFile = Join-Path $dir 'checksums.txt'; Invoke-WebRequest -Uri ($base + '/' + $asset) -OutFile $bin; Invoke-WebRequest -Uri ($base + '/checksums.txt') -OutFile $sumFile; $line = (Get-Content $sumFile | Where-Object { $_ -match (' ' + [regex]::Escape($asset) + '$') } | Select-Object -First 1); if (-not $line) { throw 'Checksum entry missing for ' + $asset }; $expected = ($line -split '\s+')[0].ToLower(); $actual = (Get-FileHash -Path $bin -Algorithm SHA256).Hash.ToLower(); if ($actual -ne $expected) { throw ('SHA-256 mismatch: expected ' + $expected + ' got ' + $actual) }; $args = @('review'); if ($env:INPUT_LANGUAGE) { $args += @('--language', $env:INPUT_LANGUAGE) }; if ($env:INPUT_MIN_SEVERITY) { $args += @('--min-severity', $env:INPUT_MIN_SEVERITY) }; if ($env:INPUT_MAX_COMMENTS) { $args += @('--max-comments', $env:INPUT_MAX_COMMENTS) }; if ($env:INPUT_MAX_FILES) { $args += @('--max-files', $env:INPUT_MAX_FILES) }; if ($env:INPUT_ALLOW_INSECURE_HTTP -eq 'true') { $args += '--allow-insecure-http' }; if ($env:INPUT_NO_SUGGESTIONS -eq 'true') { $args += '--no-suggestions' }; if ($env:INPUT_FAIL_ON_ERROR -eq 'true') { $args += '--fail-on-error' }; if ($env:INPUT_DRY_RUN -eq 'true') { $args += '--dry-run' }; if ($env:INPUT_DEEP -eq 'true') { $args += '--deep' }; & $bin @args; exit $LASTEXITCODE"

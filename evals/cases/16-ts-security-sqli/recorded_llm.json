@@ -1,0 +1,15 @@
+{
+  "findings": [
+    {
+      "path": "src/users.ts",
+      "line": 2,
+      "code_snippet": "const sql = `SELECT * FROM users WHERE email = '${email}'`;",
+      "category": "security",
+      "severity": "critical",
+      "introduced_by_change": true,
+      "scenario": "email = \"' OR '1'='1\" bypasses WHERE clause and returns all users",
+      "message": "SQL injection: `email` is interpolated directly into SQL instead of using parameterized queries.",
+      "suggestion": "return db.query('SELECT * FROM users WHERE email = $1', [email]);"
+    }
+  ]
+}
