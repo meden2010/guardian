@@ -179,11 +179,11 @@ pub fn render_fix_advisor_markdown(advice: &FixAdvice, language: &str) -> String
 
     let header_line = if is_es {
         format!(
-            "🤖 **Fix con IA** · Complejidad: `{comp_label}` · ~{total_tok} tokens est. · {rec_snippet}"
+            "🤖 **Fix con IA** · Complejidad: `{comp_label}` · ≈{total_tok} tokens est. · {rec_snippet}"
         )
     } else {
         format!(
-            "🤖 **AI Fix Advisor** · Complexity: `{comp_label}` · ~{total_tok} est. tokens · {rec_snippet}"
+            "🤖 **AI Fix Advisor** · Complexity: `{comp_label}` · ≈{total_tok} est. tokens · {rec_snippet}"
         )
     };
 
@@ -204,7 +204,7 @@ pub fn render_fix_advisor_markdown(advice: &FixAdvice, language: &str) -> String
         let tier_display = format_tier_label(&opt.tier, opt.recommended, is_es);
         let cost_display = format_cost_usd(opt.estimated_cost_usd, opt.is_local, is_es);
         rows.push_str(&format!(
-            "| {tier_display} | `{}` | ~{} | {cost_display} |\n",
+            "| {tier_display} | `{}` | ≈{} | {cost_display} |\n",
             opt.model,
             opt.total_tokens()
         ));
@@ -348,9 +348,9 @@ pub fn format_cost_usd(cost_usd: f64, is_local: bool, _is_es: bool) -> String {
         return "$0.00 (local)".to_string();
     }
     if cost_usd < 0.001 {
-        format!("~${cost_usd:.4} USD")
+        format!("≈${cost_usd:.4} USD")
     } else {
-        format!("~${cost_usd:.3} USD")
+        format!("≈${cost_usd:.3} USD")
     }
 }
 
