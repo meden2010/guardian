@@ -474,6 +474,73 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
     .await
 }
 
+/// Runs only the Challenger pass on external bot comments for a PR and splices
+/// the updated validation section into Guardian's existing summary comment.
+pub async fn execute_challenger_with_token(params: ReviewExecutionParams) -> Result<()> {
+    let pr_spec = params
+        .pr
+        .ok_or_else(|| anyhow::anyhow!("missing PR spec for challenger execution"))?;
+    let pr_ref = PrRef::parse(&pr_spec)?;
+    let gh_token = match params.github_token_override {
+        Some(tok) if !tok.trim().is_empty() => tok,
+        _ => std::env::var("GITHUB_TOKEN")
+            .context("ERR_MISSING_GITHUB_TOKEN: set GITHUB_TOKEN for challenger")?,
+    };
+    let gh = GitHubClient::new(params.github_api_url, gh_token)?;
+    let external_comments = gh.fetch_external_bot_comments(&pr_ref).await;
+    if external_comments.is_empty() {
+        return Ok(());
+    }
+
+    let pr_info = gh.fetch_pr(&pr_ref).await?;
+    let repo_yaml = gh
+        .fetch_file_at_ref(&pr_ref, ".guardian.yml", &pr_info.base.sha)
+        .await?;
+    let config = resolve_effective_config(repo_yaml.as_deref(), &params.overrides)?;
+    let raw_diff = gh.fetch_pr_diff(&pr_ref).await?;
+    let parsed_diff = parse_unified_diff(&raw_diff, &config);
+    let annotated_diff = guardian_core::diff::render_files_for_prompt(&parsed_diff.files);
+
+    let model = params
+        .secondary_model
+        .as_deref()
+        .or(params.model.as_deref())
+        .ok_or_else(|| anyhow::anyhow!("ERR_MISSING_MODEL: pass --model"))?
+        .to_string();
+    let api_key = std::env::var(&params.api_key_env)
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+        base_url: params.base_url,
+        model,
+        fallback_model: params.fallback_model,
+        api_key,
+        allow_insecure_http: params.allow_insecure_http,
+        timeout_secs: params.timeout_secs,
+    })?;
+
+    let (notes, _usage) = challenger::validate_external_bot_comments(
+        &client,
+        &external_comments,
+        &annotated_diff,
+        None,
+        &config.language,
+    )
+    .await?;
+
+    let updated = gh
+        .update_summary_challenger(&pr_ref, &notes, &config.language)
+        .await?;
+    tracing::info!(
+        pr = %pr_spec,
+        external_comments = external_comments.len(),
+        challenger_notes = notes.len(),
+        summary_updated = updated,
+        "Completed webhook Challenger validation"
+    );
+    Ok(())
+}
+
 pub async fn execute_review_with_token(
     params: ReviewExecutionParams,
     effective_fail_on_error: &mut bool,

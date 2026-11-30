@@ -28,7 +28,10 @@ use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 
 use crate::llm::validate_base_url;
-use crate::{execute_review_with_token, CliConfigOverrides, CliSeverity, ReviewExecutionParams};
+use crate::{
+    execute_challenger_with_token, execute_review_with_token, CliConfigOverrides, CliSeverity,
+    ReviewExecutionParams,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -127,6 +130,7 @@ struct ServerState {
     timeout_secs: u64,
     overrides: CliConfigOverrides,
     in_flight: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    challenger_debounce: Arc<Mutex<HashMap<String, AbortHandle>>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,6 +161,86 @@ struct WebhookRepo {
 #[derive(Debug, Deserialize)]
 struct WebhookInstallation {
     id: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookUser {
+    login: String,
+    #[serde(rename = "type")]
+    user_type: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookCommentBody {
+    body: Option<String>,
+    user: Option<WebhookUser>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookPrRef {
+    number: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct WebhookIssueRef {
+    number: u64,
+    pull_request: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BotCommentWebhook {
+    action: String,
+    repository: WebhookRepo,
+    installation: Option<WebhookInstallation>,
+    pull_request: Option<WebhookPrRef>,
+    issue: Option<WebhookIssueRef>,
+    review: Option<WebhookCommentBody>,
+    comment: Option<WebhookCommentBody>,
+}
+
+fn is_external_bot(login: &str, user_type: Option<&str>) -> bool {
+    let is_bot = user_type == Some("Bot") || login.ends_with("[bot]");
+    is_bot && !login.to_ascii_lowercase().contains("guardian")
+}
+
+/// Extracts `(pr_spec, installation_id)` if a comment/review webhook came from an
+/// external bot on a PR and has non-empty body text.
+fn extract_bot_comment_pr(event: &str, body: &[u8]) -> Option<(String, u64)> {
+    let payload: BotCommentWebhook = serde_json::from_slice(body).ok()?;
+    let installation = payload.installation?;
+
+    let (pr_number, author, text) = match event {
+        "pull_request_review" if payload.action == "submitted" => {
+            let pr = payload.pull_request?;
+            let review = payload.review?;
+            (pr.number, review.user?, review.body.unwrap_or_default())
+        }
+        "pull_request_review_comment" if payload.action == "created" => {
+            let pr = payload.pull_request?;
+            let comment = payload.comment?;
+            (pr.number, comment.user?, comment.body.unwrap_or_default())
+        }
+        "issue_comment" if payload.action == "created" => {
+            let issue = payload.issue?;
+            issue.pull_request.as_ref()?;
+            let comment = payload.comment?;
+            (
+                issue.number,
+                comment.user?,
+                comment.body.unwrap_or_default(),
+            )
+        }
+        _ => return None,
+    };
+
+    if text.trim().is_empty() || !is_external_bot(&author.login, author.user_type.as_deref()) {
+        return None;
+    }
+
+    Some((
+        format!("{}#{}", payload.repository.full_name, pr_number),
+        installation.id,
+    ))
 }
 
 /// Verifies GitHub's `X-Hub-Signature-256` (`sha256=<hex>`) in constant time.
@@ -278,6 +362,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             deep: false,
         },
         in_flight: Arc::new(Mutex::new(HashMap::new())),
+        challenger_debounce: Arc::new(Mutex::new(HashMap::new())),
     };
 
     let app = build_router(state);
@@ -339,6 +424,40 @@ async fn webhook_handler(
         return (
             StatusCode::OK,
             Json(serde_json::json!({"ok": true, "event": "ping"})),
+        );
+    }
+
+    if matches!(
+        event,
+        "pull_request_review" | "pull_request_review_comment" | "issue_comment"
+    ) {
+        let Some((pr_spec, installation_id)) = extract_bot_comment_pr(event, &body) else {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "ignored_comment_event": event})),
+            );
+        };
+
+        let pr_key = pr_spec.clone();
+        let state_clone = state.clone();
+        let handle = tokio::spawn(async move {
+            // Debounce burst comments (e.g. inline + summary from CodeRabbit/Copilot)
+            // so Challenger runs once per PR wave and updates the summary cleanly.
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            if let Err(err) = dispatch_challenger(&state_clone, &pr_spec, installation_id).await {
+                let safe = guardian_core::redact::redact_secrets(&format!("{err:#}"));
+                tracing::error!(pr = %pr_spec, error = %safe, "Webhook Challenger update failed");
+            }
+        });
+
+        let mut guard = state.challenger_debounce.lock().await;
+        if let Some(prev) = guard.insert(pr_key, handle.abort_handle()) {
+            prev.abort();
+        }
+
+        return (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({"accepted": true, "mode": "challenger"})),
         );
     }
 
@@ -442,6 +561,43 @@ async fn dispatch_pr_review(
     .await
 }
 
+async fn dispatch_challenger(
+    state: &ServerState,
+    pr_spec: &str,
+    installation_id: u64,
+) -> Result<()> {
+    let token = mint_installation_token(
+        &state.http,
+        &state.github_api_url,
+        state.app_id,
+        &state.private_key_pem,
+        installation_id,
+    )
+    .await?;
+
+    execute_challenger_with_token(ReviewExecutionParams {
+        diff_file: None,
+        staged: false,
+        base: None,
+        pr: Some(pr_spec.to_string()),
+        base_url: state.llm_base_url.clone(),
+        model: Some(state.model.clone()),
+        fallback_model: state.fallback_model.clone(),
+        secondary_model: state.secondary_model.clone(),
+        api_key_env: state.api_key_env.clone(),
+        allow_insecure_http: state.allow_insecure_http,
+        overrides: state.overrides.clone(),
+        local_config_path: None,
+        timeout_secs: state.timeout_secs,
+        record: None,
+        replay: None,
+        dry_run: false,
+        github_api_url: state.github_api_url.clone(),
+        github_token_override: Some(token),
+    })
+    .await
+}
+
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
     tracing::info!("Shutdown signal received; stopping webhook server");
@@ -499,6 +655,7 @@ mod tests {
                 deep: false,
             },
             in_flight: Arc::new(Mutex::new(HashMap::new())),
+            challenger_debounce: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -544,5 +701,68 @@ mod tests {
         assert_eq!(good.status(), reqwest::StatusCode::OK);
 
         server_task.abort();
+    }
+
+    #[test]
+    fn extracts_external_bot_comment_events_and_ignores_humans_and_guardian() {
+        let bot_review = br#"{
+            "action": "submitted",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "pull_request": {"number": 12},
+            "review": {
+                "body": "Consider checking nil here.",
+                "user": {"login": "coderabbitai[bot]", "type": "Bot"}
+            }
+        }"#;
+        assert_eq!(
+            extract_bot_comment_pr("pull_request_review", bot_review),
+            Some(("acme/repo#12".to_string(), 99))
+        );
+
+        let guardian_comment = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 12, "pull_request": {}},
+            "comment": {
+                "body": "Guardian summary",
+                "user": {"login": "guardian-rev[bot]", "type": "Bot"}
+            }
+        }"#;
+        assert_eq!(
+            extract_bot_comment_pr("issue_comment", guardian_comment),
+            None
+        );
+
+        let plain_issue_bot = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 12},
+            "comment": {
+                "body": "Issue triage",
+                "user": {"login": "triage[bot]", "type": "Bot"}
+            }
+        }"#;
+        assert_eq!(
+            extract_bot_comment_pr("issue_comment", plain_issue_bot),
+            None
+        );
+
+        let human_comment = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "pull_request": {"number": 12},
+            "comment": {
+                "body": "LGTM",
+                "user": {"login": "alice", "type": "User"}
+            }
+        }"#;
+        assert_eq!(
+            extract_bot_comment_pr("pull_request_review_comment", human_comment),
+            None
+        );
     }
 }

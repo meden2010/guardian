@@ -920,6 +920,67 @@ impl GitHubClient {
         }
         Ok(())
     }
+
+    /// Updates an existing Guardian summary comment with fresh Challenger notes.
+    /// Returns `Ok(false)` if no Guardian summary comment exists yet on the PR.
+    pub async fn update_summary_challenger(
+        &self,
+        pr: &PrRef,
+        notes: &[ChallengerNote],
+        language: &str,
+    ) -> Result<bool> {
+        let list_url = format!(
+            "{}/repos/{}/{}/issues/{}/comments?per_page=100",
+            self.api_base, pr.owner, pr.repo, pr.number
+        );
+        let list_resp = self
+            .http
+            .get(&list_url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await
+            .context("failed listing PR issue comments for challenger update")?;
+
+        if !list_resp.status().is_success() {
+            return Ok(false);
+        }
+        let existing: Vec<CommentNode> = list_resp.json().await.unwrap_or_default();
+        let Some(found) = existing
+            .into_iter()
+            .find(|c| c.body.contains(SUMMARY_MARKER))
+        else {
+            return Ok(false);
+        };
+
+        let updated = guardian_core::filter::splice_challenger_block(&found.body, notes, language);
+        if updated == found.body {
+            return Ok(true);
+        }
+
+        let patch_url = format!(
+            "{}/repos/{}/{}/issues/comments/{}",
+            self.api_base, pr.owner, pr.repo, found.id
+        );
+        let patch_resp = self
+            .http
+            .patch(&patch_url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .json(&CommentBody { body: &updated })
+            .send()
+            .await
+            .context("failed patching summary comment with challenger notes")?;
+        if !patch_resp.status().is_success() {
+            bail!(
+                "ERR_GITHUB_COMMENT_HTTP: HTTP {} patching summary comment",
+                patch_resp.status()
+            );
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

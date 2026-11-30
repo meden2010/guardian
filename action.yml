@@ -65,7 +65,7 @@ inputs:
   version:
     description: "Guardian release tag to download and verify"
     required: false
-    default: "v1.3.1"
+    default: "v1.3.2"
 
 runs:
   using: "composite"

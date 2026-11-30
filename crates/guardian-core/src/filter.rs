@@ -495,6 +495,105 @@ pub fn format_processing_summary(language: &str, svg_url: Option<&str>) -> Strin
     )
 }
 
+const CHALLENGER_START_MARKER: &str = "<!-- guardian:challenger:start -->";
+const CHALLENGER_END_MARKER: &str = "<!-- guardian:challenger:end -->";
+
+pub fn render_challenger_block(notes: &[ChallengerNote], language: &str) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let is_es = is_spanish(language);
+    let heading = if is_es {
+        "⚔️ **Validación de otros reviewers:**"
+    } else {
+        "⚔️ **External reviewer check:**"
+    };
+    let mut buf = format!("{CHALLENGER_START_MARKER}\n>\n> {heading}\n");
+    for note in notes.iter().take(8) {
+        let loc = match note.line {
+            Some(ln) => format!("`{}:{ln}`", note.path),
+            None => format!("`{}`", note.path),
+        };
+        match note.verdict {
+            ChallengerVerdict::Valid => {
+                let lbl = if is_es { "Validado" } else { "Validated" };
+                buf.push_str(&format!(
+                    "> - ✅ **{lbl}** (`{}` en {loc})\n",
+                    note.reviewer
+                ));
+            }
+            ChallengerVerdict::FlawedFix => {
+                let lbl = if is_es {
+                    "Riesgo en sugerencia"
+                } else {
+                    "Flawed suggestion"
+                };
+                buf.push_str(&format!(
+                    "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
+                    note.reviewer, note.summary
+                ));
+            }
+            ChallengerVerdict::FalsePositive => {
+                let lbl = if is_es {
+                    "Falso positivo detectado"
+                } else {
+                    "False positive flagged"
+                };
+                buf.push_str(&format!(
+                    "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
+                    note.reviewer, note.summary
+                ));
+            }
+        }
+    }
+    buf.push_str(&format!("{CHALLENGER_END_MARKER}\n"));
+    buf
+}
+
+/// Inserts or replaces the Challenger validation section inside an existing Guardian summary comment.
+pub fn splice_challenger_block(
+    existing_summary: &str,
+    notes: &[ChallengerNote],
+    language: &str,
+) -> String {
+    let block = render_challenger_block(notes, language);
+
+    if let (Some(start), Some(end)) = (
+        existing_summary.find(CHALLENGER_START_MARKER),
+        existing_summary.find(CHALLENGER_END_MARKER),
+    ) {
+        let after_end = end + CHALLENGER_END_MARKER.len();
+        let after_end = if existing_summary[after_end..].starts_with('\n') {
+            after_end + 1
+        } else {
+            after_end
+        };
+        return format!(
+            "{}{}{}",
+            &existing_summary[..start],
+            block,
+            &existing_summary[after_end..]
+        );
+    }
+
+    if block.is_empty() {
+        return existing_summary.to_string();
+    }
+
+    for anchor in ["> **Severidad:**", "> **Severity:**", "> <details>"] {
+        if let Some(pos) = existing_summary.find(anchor) {
+            return format!(
+                "{}{}{}",
+                &existing_summary[..pos],
+                block,
+                &existing_summary[pos..]
+            );
+        }
+    }
+
+    format!("{existing_summary}\n{block}")
+}
+
 /// Formats the enriched single fixed PR summary comment (`<!-- guardian:summary:v1 -->`).
 pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
     let is_es = is_spanish(report.language);
@@ -728,54 +827,7 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
         String::new()
     };
 
-    let challenger_block = if !report.challenger_notes.is_empty() {
-        let heading = if is_es {
-            "⚔️ **Validación de otros reviewers:**"
-        } else {
-            "⚔️ **External reviewer check:**"
-        };
-        let mut buf = format!(">\n> {heading}\n");
-        for note in report.challenger_notes.iter().take(8) {
-            let loc = match note.line {
-                Some(ln) => format!("`{}:{ln}`", note.path),
-                None => format!("`{}`", note.path),
-            };
-            match note.verdict {
-                ChallengerVerdict::Valid => {
-                    let lbl = if is_es { "Validado" } else { "Validated" };
-                    buf.push_str(&format!(
-                        "> - ✅ **{lbl}** (`{}` en {loc})\n",
-                        note.reviewer
-                    ));
-                }
-                ChallengerVerdict::FlawedFix => {
-                    let lbl = if is_es {
-                        "Riesgo en sugerencia"
-                    } else {
-                        "Flawed suggestion"
-                    };
-                    buf.push_str(&format!(
-                        "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
-                        note.reviewer, note.summary
-                    ));
-                }
-                ChallengerVerdict::FalsePositive => {
-                    let lbl = if is_es {
-                        "Falso positivo detectado"
-                    } else {
-                        "False positive flagged"
-                    };
-                    buf.push_str(&format!(
-                        "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
-                        note.reviewer, note.summary
-                    ));
-                }
-            }
-        }
-        buf
-    } else {
-        String::new()
-    };
+    let challenger_block = render_challenger_block(report.challenger_notes, report.language);
 
     let usage_rows = if let Some(u) = report.review_usage {
         let (tok_lbl, dur_lbl) = if is_es {
@@ -1127,5 +1179,27 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(summary.contains("📂 Archivos revisados (1)"));
         assert!(summary.contains("⏭️ Archivos omitidos (1)"));
         assert!(summary.contains("`Cargo.lock` *(lockfile)*"));
+
+        let notes = vec![ChallengerNote {
+            reviewer: "coderabbitai[bot]".to_string(),
+            path: "src/lib.rs".to_string(),
+            line: Some(12),
+            verdict: ChallengerVerdict::Valid,
+            summary: "ok".to_string(),
+        }];
+        let spliced = splice_challenger_block(&summary, &notes, "es");
+        assert!(spliced.contains("⚔️ **Validación de otros reviewers:**"));
+        assert!(spliced.contains("coderabbitai[bot]"));
+
+        let updated_notes = vec![ChallengerNote {
+            reviewer: "copilot[bot]".to_string(),
+            path: "src/main.rs".to_string(),
+            line: Some(4),
+            verdict: ChallengerVerdict::FalsePositive,
+            summary: "ya está validado".to_string(),
+        }];
+        let respliced = splice_challenger_block(&spliced, &updated_notes, "es");
+        assert!(!respliced.contains("coderabbitai[bot]"));
+        assert!(respliced.contains("copilot[bot]"));
     }
 }
