@@ -1,8 +1,10 @@
-//! Deterministic Fix Advisor: builds a copy-pasteable AI fix prompt, recommends
-//! at least 3 configurable model profiles, and estimates token + USD fix cost
-//! with zero extra LLM calls.
+//! Deterministic Fix Advisor: builds a copy-pasteable AI fix prompt, dynamically
+//! selects 3 task-appropriate models from a curated multi-provider Auto catalog (or
+//! custom `.guardian.yml` overrides), and estimates token + USD fix cost with zero extra LLM calls.
 
-use crate::types::{FindingCategory, FixAdvisorConfig, Severity, ValidatedFinding};
+use crate::types::{
+    FindingCategory, FixAdvisorConfig, ModelPriceProfile, Severity, ValidatedFinding,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FixComplexity {
@@ -26,6 +28,7 @@ impl FixComplexity {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelCostEstimate {
+    pub provider: String,
     pub tier: String,
     pub model: String,
     pub recommended: bool,
@@ -44,6 +47,7 @@ impl ModelCostEstimate {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FixAdvice {
     pub complexity: FixComplexity,
+    pub rationale: String,
     pub prompt: String,
     pub estimated_input_tokens: u64,
     pub estimated_output_tokens: u64,
@@ -59,6 +63,85 @@ impl FixAdvice {
     pub fn recommended(&self) -> Option<&ModelCostEstimate> {
         self.options.get(self.recommended_index)
     }
+}
+
+/// Curated, versioned multi-provider model catalog used in Auto mode when `.guardian.yml`
+/// does not pin explicit `fix_advisor.models`.
+pub fn auto_catalog() -> Vec<ModelPriceProfile> {
+    vec![
+        ModelPriceProfile {
+            provider: "google".to_string(),
+            tier: "fast".to_string(),
+            model: "gemini-2.5-flash".to_string(),
+            input_usd_per_1m: 0.15,
+            output_usd_per_1m: 0.60,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "openai".to_string(),
+            tier: "fast".to_string(),
+            model: "gpt-4.1-mini".to_string(),
+            input_usd_per_1m: 0.40,
+            output_usd_per_1m: 1.60,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "anthropic".to_string(),
+            tier: "fast".to_string(),
+            model: "claude-haiku-4.5".to_string(),
+            input_usd_per_1m: 0.80,
+            output_usd_per_1m: 4.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "anthropic".to_string(),
+            tier: "balanced".to_string(),
+            model: "claude-sonnet-4.5".to_string(),
+            input_usd_per_1m: 3.00,
+            output_usd_per_1m: 15.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "openai".to_string(),
+            tier: "balanced".to_string(),
+            model: "gpt-4.1".to_string(),
+            input_usd_per_1m: 2.00,
+            output_usd_per_1m: 8.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "google".to_string(),
+            tier: "balanced".to_string(),
+            model: "gemini-2.5-pro".to_string(),
+            input_usd_per_1m: 1.25,
+            output_usd_per_1m: 10.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "openai".to_string(),
+            tier: "reasoning".to_string(),
+            model: "o3".to_string(),
+            input_usd_per_1m: 2.00,
+            output_usd_per_1m: 8.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "anthropic".to_string(),
+            tier: "reasoning".to_string(),
+            model: "claude-opus-4".to_string(),
+            input_usd_per_1m: 15.00,
+            output_usd_per_1m: 75.00,
+            is_local: false,
+        },
+        ModelPriceProfile {
+            provider: "local".to_string(),
+            tier: "local".to_string(),
+            model: "qwen2.5-coder:7b (Ollama)".to_string(),
+            input_usd_per_1m: 0.0,
+            output_usd_per_1m: 0.0,
+            is_local: true,
+        },
+    ]
 }
 
 /// Classifies fix complexity deterministically from finding category, severity, and shape.
@@ -84,7 +167,7 @@ pub fn classify_complexity(finding: &ValidatedFinding) -> FixComplexity {
     FixComplexity::Medium
 }
 
-/// Builds a copy-pasteable fix prompt and estimates tokens + USD cost across configured models.
+/// Builds a copy-pasteable fix prompt and selects 3 models dynamically with estimated tokens + USD cost.
 pub fn build_fix_advice(
     finding: &ValidatedFinding,
     config: &FixAdvisorConfig,
@@ -92,6 +175,7 @@ pub fn build_fix_advice(
 ) -> FixAdvice {
     let is_es = language.trim().to_ascii_lowercase().starts_with("es");
     let complexity = classify_complexity(finding);
+    let rationale = build_rationale(finding, complexity, is_es);
     let prompt = build_fix_prompt(finding, is_es);
 
     let prompt_tokens = ((prompt.chars().count() as u64) / 4).max(80);
@@ -102,13 +186,8 @@ pub fn build_fix_advice(
     };
     let input_tokens = prompt_tokens + context_overhead;
 
-    let models = if config.models.is_empty() {
-        FixAdvisorConfig::default().models
-    } else {
-        config.models.clone()
-    };
-
-    let recommended_index = pick_recommended_index(&models, complexity);
+    let models = select_models_for_finding(finding, complexity, config);
+    let recommended_index = pick_recommended_index(&models, complexity, finding.category);
 
     let options = models
         .iter()
@@ -121,6 +200,7 @@ pub fn build_fix_advice(
                     + ((output_tokens as f64) / 1_000_000.0) * profile.output_usd_per_1m
             };
             ModelCostEstimate {
+                provider: profile.provider.clone(),
                 tier: profile.tier.clone(),
                 model: profile.model.clone(),
                 recommended: idx == recommended_index,
@@ -134,6 +214,7 @@ pub fn build_fix_advice(
 
     FixAdvice {
         complexity,
+        rationale,
         prompt,
         estimated_input_tokens: input_tokens,
         estimated_output_tokens: output_tokens,
@@ -160,7 +241,8 @@ pub fn estimate_total_fix_cost(
     (total_tokens, total_usd)
 }
 
-/// Renders a compact 1-line summary + collapsible `<details>` block with 3 model options and copyable prompt.
+/// Renders a compact 1-line summary + collapsible `<details>` block with 3 dynamically selected
+/// model options, rationale, and copyable prompt.
 pub fn render_fix_advisor_markdown(advice: &FixAdvice, language: &str) -> String {
     let is_es = language.trim().to_ascii_lowercase().starts_with("es");
     let total_tok = advice.total_tokens();
@@ -194,9 +276,9 @@ pub fn render_fix_advisor_markdown(advice: &FixAdvice, language: &str) -> String
     };
 
     let table_header = if is_es {
-        "| Perfil | Modelo (ejemplo) | Tokens est. | Costo est. |\n| :--- | :--- | ---: | ---: |\n"
+        "| Perfil | Modelo | Tokens est. | Costo est. |\n| :--- | :--- | ---: | ---: |\n"
     } else {
-        "| Tier | Model (example) | Est. tokens | Est. cost |\n| :--- | :--- | ---: | ---: |\n"
+        "| Tier | Model | Est. tokens | Est. cost |\n| :--- | :--- | ---: | ---: |\n"
     };
 
     let mut rows = String::new();
@@ -217,25 +299,113 @@ pub fn render_fix_advisor_markdown(advice: &FixAdvice, language: &str) -> String
     };
 
     let disclaimer = if is_es {
-        "<sub>*Tokens y costos son estimados; puedes personalizar modelos y tarifas en `.guardian.yml` (`fix_advisor`).</sub>"
+        "<sub>*Selección automática según complejidad y categoría; tokens y costos son estimados (personalizable en `.guardian.yml`).</sub>"
     } else {
-        "<sub>*Tokens and costs are estimates; customize models and pricing in `.guardian.yml` (`fix_advisor`).</sub>"
+        "<sub>*Auto-selected by complexity & category; tokens and costs are estimates (customizable in `.guardian.yml`).</sub>"
     };
 
     let safe_prompt = advice.prompt.replace("```", "'''");
 
     format!(
-        "\n{header_line}\n\n<details>\n<summary>{summary_label}</summary>\n\n{table_header}{rows}\n{prompt_heading}\n\n```text\n{safe_prompt}\n```\n\n{disclaimer}\n</details>\n"
+        "\n{header_line}\n\n<details>\n<summary>{summary_label}</summary>\n\n> {rationale}\n\n{table_header}{rows}\n{prompt_heading}\n\n```text\n{safe_prompt}\n```\n\n{disclaimer}\n</details>\n"
+        ,
+        rationale = advice.rationale
     )
 }
 
-fn pick_recommended_index(
-    models: &[crate::types::ModelPriceProfile],
+fn select_models_for_finding(
+    finding: &ValidatedFinding,
     complexity: FixComplexity,
+    config: &FixAdvisorConfig,
+) -> Vec<ModelPriceProfile> {
+    if !config.models.is_empty() {
+        return config.models.clone();
+    }
+
+    let catalog = auto_catalog();
+    let filtered: Vec<ModelPriceProfile> = if config.providers.is_empty() {
+        catalog.clone()
+    } else {
+        let f: Vec<ModelPriceProfile> = catalog
+            .iter()
+            .filter(|m| {
+                config
+                    .providers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&m.provider))
+            })
+            .cloned()
+            .collect();
+        if f.is_empty() {
+            catalog.clone()
+        } else {
+            f
+        }
+    };
+
+    let desired_models: Vec<&str> = match complexity {
+        FixComplexity::Simple => vec![
+            "gemini-2.5-flash",
+            "gpt-4.1-mini",
+            "qwen2.5-coder:7b (Ollama)",
+        ],
+        FixComplexity::Medium => {
+            if matches!(
+                finding.category,
+                FindingCategory::Performance | FindingCategory::ResourceLeak
+            ) {
+                vec!["gpt-4.1-mini", "gemini-2.5-pro", "claude-sonnet-4.5"]
+            } else {
+                vec![
+                    "gpt-4.1-mini",
+                    "claude-sonnet-4.5",
+                    "qwen2.5-coder:7b (Ollama)",
+                ]
+            }
+        }
+        FixComplexity::Complex => {
+            if matches!(
+                finding.category,
+                FindingCategory::Concurrency | FindingCategory::BreakingChange
+            ) {
+                vec!["gemini-2.5-pro", "o3", "claude-sonnet-4.5"]
+            } else {
+                vec!["claude-sonnet-4.5", "claude-opus-4", "gemini-2.5-pro"]
+            }
+        }
+    };
+
+    let mut picked: Vec<ModelPriceProfile> = Vec::new();
+    for target in desired_models {
+        if let Some(found) = filtered.iter().find(|m| m.model == target) {
+            if !picked.iter().any(|p| p.model == found.model) {
+                picked.push(found.clone());
+            }
+        }
+    }
+
+    // Backfill up to 3 models if `fix_advisor.providers` narrowed the pool.
+    for m in &filtered {
+        if picked.len() >= 3 {
+            break;
+        }
+        if !picked.iter().any(|p| p.model == m.model) {
+            picked.push(m.clone());
+        }
+    }
+
+    picked
+}
+
+fn pick_recommended_index(
+    models: &[ModelPriceProfile],
+    complexity: FixComplexity,
+    category: FindingCategory,
 ) -> usize {
     if models.is_empty() {
         return 0;
     }
+    let find_model = |name: &str| models.iter().position(|m| m.model == name);
     let find_tier = |needle: &str| {
         models
             .iter()
@@ -243,10 +413,48 @@ fn pick_recommended_index(
     };
     match complexity {
         FixComplexity::Simple => find_tier("fast").unwrap_or(0),
-        FixComplexity::Medium => find_tier("balanced").unwrap_or(1.min(models.len() - 1)),
+        FixComplexity::Medium => {
+            if matches!(
+                category,
+                FindingCategory::Performance | FindingCategory::ResourceLeak
+            ) {
+                find_model("gemini-2.5-pro")
+                    .or_else(|| find_tier("balanced"))
+                    .unwrap_or(1.min(models.len() - 1))
+            } else {
+                find_tier("balanced").unwrap_or(1.min(models.len() - 1))
+            }
+        }
         FixComplexity::Complex => find_tier("reasoning")
             .or_else(|| find_tier("balanced"))
             .unwrap_or(1.min(models.len() - 1)),
+    }
+}
+
+fn build_rationale(finding: &ValidatedFinding, complexity: FixComplexity, is_es: bool) -> String {
+    match (complexity, is_es) {
+        (FixComplexity::Simple, true) => {
+            "Fix puntual en una sola zona: un modelo rápido resuelve igual que uno grande ahorrando >90% de costo.".to_string()
+        }
+        (FixComplexity::Simple, false) => {
+            "Localized single-spot fix: a fast/budget model resolves this reliably at >90% lower cost.".to_string()
+        }
+        (FixComplexity::Medium, true) => format!(
+            "Cambio de complejidad media (`{}`): conviene un modelo balanceado para preservar contratos y agregar tests.",
+            finding.category.as_str()
+        ),
+        (FixComplexity::Medium, false) => format!(
+            "Medium-complexity `{}` fix: a balanced coding model handles contracts and unit tests reliably.",
+            finding.category.as_str()
+        ),
+        (FixComplexity::Complex, true) => format!(
+            "Riesgo alto (`{}`): se recomienda razonamiento profundo para evitar regresiones o huecos de seguridad.",
+            finding.category.as_str()
+        ),
+        (FixComplexity::Complex, false) => format!(
+            "High-risk `{}` issue: deeper reasoning is recommended to avoid regressions or security gaps.",
+            finding.category.as_str()
+        ),
     }
 }
 
@@ -378,37 +586,44 @@ mod tests {
     }
 
     #[test]
-    fn generates_three_model_options_and_prompt() {
-        let finding = sample_finding(FindingCategory::ErrorHandling, Severity::High, None);
-        let advice = build_fix_advice(&finding, &FixAdvisorConfig::default(), "es");
-        assert_eq!(advice.complexity, FixComplexity::Medium);
-        assert_eq!(advice.options.len(), 3);
-        assert!(advice
-            .options
-            .iter()
-            .any(|o| o.is_local && o.estimated_cost_usd == 0.0));
-        assert!(advice.prompt.contains("src/billing.rs"));
-        assert!(advice.prompt.contains("qty = 0"));
-
-        let md = render_fix_advisor_markdown(&advice, "es");
-        assert!(md.contains("<details>"));
-        assert!(md.contains("Ver 3 modelos, costos estimados y prompt de solución"));
-        assert!(md.contains("qwen2.5-coder:7b"));
-    }
-
-    #[test]
-    fn simple_finding_recommends_fast_tier_and_security_is_complex() {
+    fn auto_catalog_adapts_models_by_complexity_and_category() {
         let simple = sample_finding(
             FindingCategory::EdgeCase,
             Severity::Medium,
             Some("let unit = total.checked_div(qty).unwrap_or(0);"),
         );
-        let simple_advice = build_fix_advice(&simple, &FixAdvisorConfig::default(), "en");
+        let simple_advice = build_fix_advice(&simple, &FixAdvisorConfig::default(), "es");
         assert_eq!(simple_advice.complexity, FixComplexity::Simple);
+        assert_eq!(simple_advice.options.len(), 3);
         assert_eq!(simple_advice.recommended().unwrap().tier, "fast");
+        assert_eq!(
+            simple_advice.recommended().unwrap().model,
+            "gemini-2.5-flash"
+        );
 
         let sec = sample_finding(FindingCategory::Security, Severity::High, None);
         let sec_advice = build_fix_advice(&sec, &FixAdvisorConfig::default(), "en");
         assert_eq!(sec_advice.complexity, FixComplexity::Complex);
+        assert_eq!(sec_advice.recommended().unwrap().model, "claude-opus-4");
+
+        let conc = sample_finding(FindingCategory::Concurrency, Severity::High, None);
+        let conc_advice = build_fix_advice(&conc, &FixAdvisorConfig::default(), "en");
+        assert_eq!(conc_advice.recommended().unwrap().model, "o3");
+    }
+
+    #[test]
+    fn provider_filter_narrows_auto_selection_cleanly() {
+        let cfg = FixAdvisorConfig {
+            providers: vec!["openai".to_string()],
+            ..FixAdvisorConfig::default()
+        };
+        let finding = sample_finding(FindingCategory::ErrorHandling, Severity::High, None);
+        let advice = build_fix_advice(&finding, &cfg, "es");
+        assert_eq!(advice.options.len(), 3);
+        assert!(advice.options.iter().all(|o| o.provider == "openai"));
+
+        let md = render_fix_advisor_markdown(&advice, "es");
+        assert!(md.contains("<details>"));
+        assert!(md.contains("Ver 3 modelos, costos estimados y prompt de solución"));
     }
 }

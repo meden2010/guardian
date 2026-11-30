@@ -80,6 +80,8 @@ impl FindingCategory {
 /// Pricing tier profile for Fix Advisor model recommendations (versioned defaults, overridable in `.guardian.yml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelPriceProfile {
+    #[serde(default)]
+    pub provider: String,
     pub tier: String,
     pub model: String,
     /// USD per 1M input tokens (0.0 for local models).
@@ -90,11 +92,16 @@ pub struct ModelPriceProfile {
     pub is_local: bool,
 }
 
-/// Configuration for the deterministic Fix Advisor (prompt + 3 model options + estimated cost).
+/// Configuration for the deterministic Fix Advisor (prompt + dynamic Auto model catalog + estimated cost).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FixAdvisorConfig {
     pub enabled: bool,
     pub pricing_version: String,
+    /// Optional provider filter for Auto selection (`openai`, `anthropic`, `google`, `local`). Empty = all.
+    #[serde(default)]
+    pub providers: Vec<String>,
+    /// Optional explicit model list overriding the Auto catalog.
+    #[serde(default)]
     pub models: Vec<ModelPriceProfile>,
 }
 
@@ -103,29 +110,8 @@ impl Default for FixAdvisorConfig {
         Self {
             enabled: true,
             pricing_version: "2026-11".to_string(),
-            models: vec![
-                ModelPriceProfile {
-                    tier: "fast".to_string(),
-                    model: "gpt-4o-mini".to_string(),
-                    input_usd_per_1m: 0.15,
-                    output_usd_per_1m: 0.60,
-                    is_local: false,
-                },
-                ModelPriceProfile {
-                    tier: "balanced".to_string(),
-                    model: "claude-sonnet-4".to_string(),
-                    input_usd_per_1m: 3.00,
-                    output_usd_per_1m: 15.00,
-                    is_local: false,
-                },
-                ModelPriceProfile {
-                    tier: "local".to_string(),
-                    model: "qwen2.5-coder:7b (Ollama)".to_string(),
-                    input_usd_per_1m: 0.0,
-                    output_usd_per_1m: 0.0,
-                    is_local: true,
-                },
-            ],
+            providers: Vec::new(),
+            models: Vec::new(),
         }
     }
 }

@@ -65,6 +65,7 @@ pub struct RepoBehaviorSection {
 pub struct RepoFixAdvisorSection {
     pub enabled: Option<bool>,
     pub pricing_version: Option<String>,
+    pub providers: Option<Vec<String>>,
     pub models: Option<Vec<ModelPriceProfile>>,
 }
 
@@ -153,6 +154,13 @@ pub fn apply_repo_config(base: &ReviewConfig, repo: &RepoConfigFile) -> ReviewCo
             cfg.fix_advisor.pricing_version = pv.trim().to_string();
         }
     }
+    if let Some(providers) = &repo.fix_advisor.providers {
+        cfg.fix_advisor.providers = providers
+            .iter()
+            .map(|p| p.trim().to_ascii_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+    }
     if let Some(models) = &repo.fix_advisor.models {
         if !models.is_empty() {
             cfg.fix_advisor.models = models.clone();
@@ -216,7 +224,7 @@ fn collect_unknown_key_warnings(val: &serde_yaml::Value) -> Vec<String> {
                 check_nested_keys(
                     v,
                     "fix_advisor",
-                    &["enabled", "pricing_version", "models"],
+                    &["enabled", "pricing_version", "providers", "models"],
                     &mut warnings,
                 );
             }
