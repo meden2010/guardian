@@ -778,6 +778,7 @@ pub async fn execute_review_with_token(
                     skills_context: skills_context.as_deref(),
                     pr_collisions: &pr_collisions,
                     config: &config,
+                    use_critic: false,
                 },
             )
             .await?;

@@ -19,6 +19,8 @@ pub struct OrchestratorInput<'a> {
     pub skills_context: Option<&'a str>,
     pub pr_collisions: &'a [PrCollision],
     pub config: &'a ReviewConfig,
+    /// Optional Critic pass (disabled by default to preserve recall on smaller 7B models).
+    pub use_critic: bool,
 }
 
 pub struct OrchestratorOutput {
@@ -159,8 +161,8 @@ pub async fn run_orchestrated_review(
         bail!("ERR_ORCHESTRATOR_NO_SUBAGENTS: no categories enabled for deep review");
     }
 
-    // Critic verification pass in --deep mode when candidate findings exist.
-    if !combined_findings.is_empty() {
+    // Optional Critic verification pass when explicitly enabled and candidate findings exist.
+    if input.use_critic && !combined_findings.is_empty() {
         match run_critic_pass(
             client,
             &combined_findings,
@@ -309,6 +311,7 @@ mod tests {
                 skills_context: None,
                 pr_collisions: &[],
                 config: &cfg,
+                use_critic: false,
             },
         )
         .await
