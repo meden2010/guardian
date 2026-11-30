@@ -66,6 +66,14 @@ pub struct ServeArgs {
     #[arg(long, env = "GUARDIAN_LLM_MODEL")]
     pub model: String,
 
+    /// Optional fallback model tried automatically if the primary model fails
+    #[arg(long, env = "GUARDIAN_LLM_FALLBACK_MODEL")]
+    pub fallback_model: Option<String>,
+
+    /// Optional separate model for Subagent 2 (Security/Contracts) in `--deep` mode
+    #[arg(long, env = "GUARDIAN_LLM_SECONDARY_MODEL")]
+    pub secondary_model: Option<String>,
+
     /// Name of environment variable containing the LLM API key (optional for local servers)
     #[arg(long, default_value = "GUARDIAN_LLM_API_KEY")]
     pub api_key_env: String,
@@ -112,6 +120,8 @@ struct ServerState {
     github_api_url: String,
     llm_base_url: String,
     model: String,
+    fallback_model: Option<String>,
+    secondary_model: Option<String>,
     api_key_env: String,
     allow_insecure_http: bool,
     timeout_secs: u64,
@@ -253,6 +263,8 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         github_api_url: args.github_api_url.trim_end_matches('/').to_string(),
         llm_base_url: validated_llm_url,
         model: args.model,
+        fallback_model: args.fallback_model,
+        secondary_model: args.secondary_model,
         api_key_env: args.api_key_env,
         allow_insecure_http: args.allow_insecure_http,
         timeout_secs: args.timeout_secs,
@@ -412,6 +424,8 @@ async fn dispatch_pr_review(
             pr: Some(pr_spec.to_string()),
             base_url: state.llm_base_url.clone(),
             model: Some(state.model.clone()),
+            fallback_model: state.fallback_model.clone(),
+            secondary_model: state.secondary_model.clone(),
             api_key_env: state.api_key_env.clone(),
             allow_insecure_http: state.allow_insecure_http,
             overrides: state.overrides.clone(),
@@ -470,6 +484,8 @@ mod tests {
             github_api_url: "https://api.github.com".into(),
             llm_base_url: "https://api.openai.com/v1".into(),
             model: "qwen2.5-coder:7b".into(),
+            fallback_model: None,
+            secondary_model: None,
             api_key_env: "GUARDIAN_LLM_API_KEY".into(),
             allow_insecure_http: false,
             timeout_secs: 60,

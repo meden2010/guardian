@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct OpenAiCompatibleConfig {
     pub base_url: String,
     pub model: String,
+    /// Optional fallback model tried automatically if the primary model fails.
+    pub fallback_model: Option<String>,
     pub api_key: Option<String>,
     pub allow_insecure_http: bool,
     pub timeout_secs: u64,
@@ -124,18 +126,64 @@ impl OpenAiCompatibleClient {
         Ok(())
     }
 
+    /// Clones this client pointing to a different model identifier (reusing the HTTP pool and fallback).
+    pub fn with_model(&self, model: String) -> Self {
+        let mut cfg = self.cfg.clone();
+        cfg.model = model;
+        Self {
+            http: self.http.clone(),
+            cfg,
+        }
+    }
+
     pub async fn review(&self, system_prompt: &str, user_prompt: &str) -> Result<LlmCallStats> {
+        match self
+            .review_with_model(&self.cfg.model, system_prompt, user_prompt)
+            .await
+        {
+            Ok(stats) => Ok(stats),
+            Err(primary_err) => {
+                if let Some(fb) = self
+                    .cfg
+                    .fallback_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && *m != self.cfg.model)
+                {
+                    tracing::warn!(
+                        primary = %self.cfg.model,
+                        fallback = %fb,
+                        error = %primary_err,
+                        "Primary model failed; falling back to secondary model"
+                    );
+                    self.review_with_model(fb, system_prompt, user_prompt).await
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    async fn review_with_model(
+        &self,
+        model_name: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<LlmCallStats> {
         let (first_text, mut usage) = self
-            .send_chat(vec![
-                ChatMessage {
-                    role: "system",
-                    content: system_prompt,
-                },
-                ChatMessage {
-                    role: "user",
-                    content: user_prompt,
-                },
-            ])
+            .send_chat(
+                model_name,
+                vec![
+                    ChatMessage {
+                        role: "system",
+                        content: system_prompt,
+                    },
+                    ChatMessage {
+                        role: "user",
+                        content: user_prompt,
+                    },
+                ],
+            )
             .await?;
 
         match parse_llm_output(&first_text) {
@@ -146,24 +194,27 @@ impl OpenAiCompatibleClient {
                     "Your previous response was not valid JSON matching `{{\"findings\": [...]}}` (error: {first_err}). Return ONLY corrected valid JSON."
                 );
                 let (second_text, retry_usage) = self
-                    .send_chat(vec![
-                        ChatMessage {
-                            role: "system",
-                            content: system_prompt,
-                        },
-                        ChatMessage {
-                            role: "user",
-                            content: user_prompt,
-                        },
-                        ChatMessage {
-                            role: "assistant",
-                            content: &first_text,
-                        },
-                        ChatMessage {
-                            role: "user",
-                            content: &repair_prompt,
-                        },
-                    ])
+                    .send_chat(
+                        model_name,
+                        vec![
+                            ChatMessage {
+                                role: "system",
+                                content: system_prompt,
+                            },
+                            ChatMessage {
+                                role: "user",
+                                content: user_prompt,
+                            },
+                            ChatMessage {
+                                role: "assistant",
+                                content: &first_text,
+                            },
+                            ChatMessage {
+                                role: "user",
+                                content: &repair_prompt,
+                            },
+                        ],
+                    )
                     .await?;
                 usage.prompt_tokens += retry_usage.prompt_tokens;
                 usage.completion_tokens += retry_usage.completion_tokens;
@@ -174,10 +225,14 @@ impl OpenAiCompatibleClient {
         }
     }
 
-    async fn send_chat(&self, messages: Vec<ChatMessage<'_>>) -> Result<(String, TokenUsage)> {
+    async fn send_chat(
+        &self,
+        model_name: &str,
+        messages: Vec<ChatMessage<'_>>,
+    ) -> Result<(String, TokenUsage)> {
         let url = format!("{}/chat/completions", self.cfg.base_url);
         let body = ChatRequest {
-            model: &self.cfg.model,
+            model: model_name,
             temperature: 0.1,
             response_format: ResponseFormat {
                 kind: "json_object",
@@ -275,6 +330,7 @@ mod tests {
         let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
             base_url: format!("{}/v1", server.uri()),
             model: "qwen2.5-coder:14b".to_string(),
+            fallback_model: None,
             api_key: None,
             allow_insecure_http: true,
             timeout_secs: 10,
@@ -287,5 +343,43 @@ mod tests {
             .expect("retry should succeed");
         assert!(stats.output.findings.is_empty());
         assert_eq!(stats.usage.prompt_tokens, 22);
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_fallback_model_when_primary_fails() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"findings\": []}"}}],
+                "usage": {"prompt_tokens": 15, "completion_tokens": 3}
+            })))
+            .mount(&server)
+            .await;
+
+        let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+            base_url: format!("{}/v1", server.uri()),
+            model: "qwen2.5-coder:7b".to_string(),
+            fallback_model: Some("gemma4:e4b".to_string()),
+            api_key: None,
+            allow_insecure_http: true,
+            timeout_secs: 10,
+        })
+        .expect("client init");
+
+        let stats = client
+            .review("sys", "usr")
+            .await
+            .expect("fallback model should succeed");
+        assert!(stats.output.findings.is_empty());
+        assert_eq!(stats.usage.prompt_tokens, 15);
     }
 }

@@ -151,6 +151,7 @@ pub async fn run_eval(args: EvalArgs) -> Result<EvalReport> {
         let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
             base_url: args.base_url.clone(),
             model: model.clone(),
+            fallback_model: None,
             api_key,
             allow_insecure_http: args.allow_insecure_http,
             timeout_secs: args.timeout_secs,

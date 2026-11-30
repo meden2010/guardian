@@ -19,6 +19,9 @@ pub struct OrchestratorInput<'a> {
     pub skills_context: Option<&'a str>,
     pub pr_collisions: &'a [PrCollision],
     pub config: &'a ReviewConfig,
+    /// Optional separate client/model for Subagent 2 (Security, Concurrency & Contracts).
+    /// When set, subagents run sequentially to avoid GPU VRAM contention on local Ollama servers.
+    pub secondary_client: Option<&'a OpenAiCompatibleClient>,
     /// Optional Critic pass (disabled by default to preserve recall on smaller 7B models).
     pub use_critic: bool,
 }
@@ -99,6 +102,7 @@ pub async fn run_orchestrated_review(
         client.review(&prompt.system, &prompt.user).await.map(Some)
     };
 
+    let sec_client = input.secondary_client.unwrap_or(client);
     let sec_fut = async {
         if sec_cats.is_empty() {
             return Ok(None);
@@ -111,10 +115,21 @@ pub async fn run_orchestrated_review(
             &sec_cats,
             input.config,
         );
-        client.review(&prompt.system, &prompt.user).await.map(Some)
+        sec_client
+            .review(&prompt.system, &prompt.user)
+            .await
+            .map(Some)
     };
 
-    let (logic_res, sec_res) = tokio::join!(logic_fut, sec_fut);
+    // Run sequentially when a distinct secondary model is used (friendly to 6GB VRAM GPUs);
+    // otherwise run both subagents concurrently.
+    let (logic_res, sec_res) = if input.secondary_client.is_some() {
+        let l = logic_fut.await;
+        let s = sec_fut.await;
+        (l, s)
+    } else {
+        tokio::join!(logic_fut, sec_fut)
+    };
 
     let mut combined_findings: Vec<LlmFinding> = Vec::new();
     let mut total_usage = TokenUsage::default();
@@ -324,6 +339,7 @@ mod tests {
         let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
             base_url: format!("{}/v1", server.uri()),
             model: "test-model".to_string(),
+            fallback_model: None,
             api_key: None,
             allow_insecure_http: true,
             timeout_secs: 10,
@@ -344,6 +360,7 @@ mod tests {
                 skills_context: None,
                 pr_collisions: &[],
                 config: &cfg,
+                secondary_client: None,
                 use_critic: false,
             },
         )

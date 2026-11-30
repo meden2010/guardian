@@ -90,6 +90,14 @@ enum Commands {
         #[arg(long, env = "GUARDIAN_LLM_MODEL")]
         model: Option<String>,
 
+        /// Optional fallback model tried automatically if the primary model fails
+        #[arg(long, env = "GUARDIAN_LLM_FALLBACK_MODEL")]
+        fallback_model: Option<String>,
+
+        /// Optional separate model for Subagent 2 (Security/Contracts) in `--deep` mode (runs sequentially for VRAM safety)
+        #[arg(long, env = "GUARDIAN_LLM_SECONDARY_MODEL")]
+        secondary_model: Option<String>,
+
         /// Name of environment variable containing the LLM API key (optional for local servers)
         #[arg(long, default_value = "GUARDIAN_LLM_API_KEY")]
         api_key_env: String,
@@ -279,6 +287,7 @@ async fn run_doctor(
         let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
             base_url: validated_url,
             model: model.unwrap_or("doctor-probe").to_string(),
+            fallback_model: None,
             api_key: std::env::var(api_key_env).ok().filter(|s| !s.is_empty()),
             allow_insecure_http,
             timeout_secs: 15,
@@ -341,6 +350,8 @@ pub struct ReviewExecutionParams {
     pub pr: Option<String>,
     pub base_url: String,
     pub model: Option<String>,
+    pub fallback_model: Option<String>,
+    pub secondary_model: Option<String>,
     pub api_key_env: String,
     pub allow_insecure_http: bool,
     pub overrides: CliConfigOverrides,
@@ -401,6 +412,8 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
         pr,
         base_url,
         model,
+        fallback_model,
+        secondary_model,
         api_key_env,
         allow_insecure_http,
         language,
@@ -428,6 +441,8 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
             pr,
             base_url,
             model,
+            fallback_model,
+            secondary_model,
             api_key_env,
             allow_insecure_http,
             overrides: CliConfigOverrides {
@@ -463,6 +478,8 @@ pub async fn execute_review_with_token(
         pr,
         base_url,
         model,
+        fallback_model,
+        secondary_model,
         api_key_env,
         allow_insecure_http,
         overrides,
@@ -758,10 +775,16 @@ pub async fn execute_review_with_token(
             let llm_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
                 base_url,
                 model: model_label.clone(),
+                fallback_model: fallback_model.clone(),
                 api_key,
                 allow_insecure_http,
                 timeout_secs,
             })?;
+            let secondary_client = secondary_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && *m != model_label)
+                .map(|m| llm_client.with_model(m.to_string()));
             let reviewed_paths_for_skills: Vec<String> =
                 parsed_diff.files.iter().map(|f| f.path.clone()).collect();
             let skills_context = guardian_core::skills::select_and_render_skills(
@@ -778,6 +801,7 @@ pub async fn execute_review_with_token(
                     skills_context: skills_context.as_deref(),
                     pr_collisions: &pr_collisions,
                     config: &config,
+                    secondary_client: secondary_client.as_ref(),
                     use_critic: false,
                 },
             )
