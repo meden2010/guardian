@@ -196,11 +196,13 @@ pub fn finalize_review(
         inline_findings: &filtered.inline_findings,
         fallback_findings: &filtered.summary_fallback_findings,
         pr_collisions: &[],
+        challenger_notes: &[],
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: 0,
         model_name,
         language: &config.language,
         fix_advisor: Some(&config.fix_advisor),
+        review_usage: None,
     });
     (filtered, summary)
 }

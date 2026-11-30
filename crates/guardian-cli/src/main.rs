@@ -1,5 +1,7 @@
+pub mod challenger;
 pub mod eval;
 pub mod github;
+pub mod learn;
 pub mod llm;
 pub mod orchestrator;
 pub mod serve;
@@ -19,7 +21,8 @@ use guardian_core::filter::{
     format_enriched_pr_summary, format_inline_comment_with_advisor, SummaryReport,
 };
 use guardian_core::types::{
-    LlmReviewOutput, PrCollision, PrMetadata, ReviewConfig, ReviewStatus, Severity,
+    ChallengerNote, LlmReviewOutput, PrCollision, PrMetadata, ReviewConfig, ReviewStatus,
+    ReviewUsageMetrics, Severity,
 };
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
 use llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig, TokenUsage};
@@ -168,6 +171,9 @@ enum Commands {
     /// Run a self-hosted GitHub App webhook server listening for PR events
     Serve(serve::ServeArgs),
 
+    /// Extract curated learning rules from PR review threads (`--pr owner/repo#123`)
+    Learn(learn::LearnArgs),
+
     /// Validate environment, URL safety, and LLM / GitHub connectivity
     Doctor {
         #[arg(
@@ -222,6 +228,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Commands::Serve(args) => serve::run_serve(args).await,
+        Commands::Learn(args) => learn::run_learn(args).await,
         cmd @ Commands::Review { .. } => {
             let mut fail_on_error = matches!(
                 &cmd,
@@ -720,12 +727,14 @@ pub async fn execute_review_with_token(
                                 inline_findings: &[],
                                 fallback_findings: &[],
                                 pr_collisions: &[],
+                                challenger_notes: &[],
                                 deduplicated_count: 0,
                                 resolved_threads_count: resolved_threads,
                                 model_name: &model_label,
                                 language: &config.language,
                                 suggestions_enabled: config.suggestions_enabled,
                                 fix_advisor: None,
+                                review_usage: None,
                             },
                         )
                         .await;
@@ -759,7 +768,7 @@ pub async fn execute_review_with_token(
         ),
     };
 
-    let llm_result: Result<(LlmReviewOutput, TokenUsage)> = async {
+    let llm_result: Result<(LlmReviewOutput, TokenUsage, usize, Vec<ChallengerNote>)> = async {
         if let Some(replay_dir) = &replay {
             let replay_file = replay_dir.join("llm_response.json");
             let raw = fs::read_to_string(&replay_file).with_context(|| {
@@ -767,7 +776,7 @@ pub async fn execute_review_with_token(
             })?;
             let out: LlmReviewOutput =
                 serde_json::from_str(&raw).context("invalid JSON in replay file")?;
-            Ok((out, TokenUsage::default()))
+            Ok((out, TokenUsage::default(), 0, Vec::new()))
         } else {
             let api_key = std::env::var(&api_key_env)
                 .ok()
@@ -785,20 +794,15 @@ pub async fn execute_review_with_token(
                 .map(str::trim)
                 .filter(|m| !m.is_empty() && *m != model_label)
                 .map(|m| llm_client.with_model(m.to_string()));
-            let reviewed_paths_for_skills: Vec<String> =
-                parsed_diff.files.iter().map(|f| f.path.clone()).collect();
-            let skills_context = guardian_core::skills::select_and_render_skills(
-                &reviewed_paths_for_skills,
-                &annotated_diff,
-                &base_repo_skills,
-            );
+
             let orch_out = orchestrator::run_orchestrated_review(
                 &llm_client,
                 &orchestrator::OrchestratorInput {
                     metadata: &redacted_metadata,
+                    parsed_diff: &parsed_diff,
                     annotated_diff: &annotated_diff,
                     file_context: rendered_file_context.as_deref(),
-                    skills_context: skills_context.as_deref(),
+                    base_repo_skills: &base_repo_skills,
                     pr_collisions: &pr_collisions,
                     config: &config,
                     secondary_client: secondary_client.as_ref(),
@@ -809,17 +813,47 @@ pub async fn execute_review_with_token(
             for warn in &orch_out.partial_warnings {
                 eprintln!("::warning::Guardian deep review partial warning: {warn}");
             }
+
+            let mut total_usage = orch_out.usage;
+            let mut total_calls = orch_out.llm_calls;
+            let mut challenger_notes = Vec::new();
+            if let Some((gh, pr_ref, _, _)) = &gh_ctx {
+                let external_comments = gh.fetch_external_bot_comments(pr_ref).await;
+                if !external_comments.is_empty() {
+                    let challenger_client = secondary_client.as_ref().unwrap_or(&llm_client);
+                    match challenger::validate_external_bot_comments(
+                        challenger_client,
+                        &external_comments,
+                        &annotated_diff,
+                        rendered_file_context.as_deref(),
+                        &config.language,
+                    )
+                    .await
+                    {
+                        Ok((notes, ch_usage)) => {
+                            total_calls += 1;
+                            total_usage.prompt_tokens += ch_usage.prompt_tokens;
+                            total_usage.completion_tokens += ch_usage.completion_tokens;
+                            challenger_notes = notes;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "External bot Challenger validation failed; continuing without it");
+                        }
+                    }
+                }
+            }
+
             if let Some(rec_dir) = &record {
                 fs::create_dir_all(rec_dir)?;
                 let pretty = serde_json::to_string_pretty(&orch_out.output)?;
                 fs::write(rec_dir.join("llm_response.json"), pretty)?;
             }
-            Ok((orch_out.output, orch_out.usage))
+            Ok((orch_out.output, total_usage, total_calls, challenger_notes))
         }
     }
     .await;
 
-    let (llm_output, usage) = match llm_result {
+    let (llm_output, usage, llm_calls, challenger_notes) = match llm_result {
         Ok(pair) => pair,
         Err(err) => {
             if !dry_run {
@@ -850,6 +884,18 @@ pub async fn execute_review_with_token(
         &existing_fps,
         &model_label,
     );
+    let elapsed = started.elapsed();
+    let review_usage = if llm_calls > 0 {
+        Some(ReviewUsageMetrics {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            duration_ms: elapsed.as_millis() as u64,
+            llm_calls,
+        })
+    } else {
+        None
+    };
+
     let reviewed_paths: Vec<String> = parsed_diff.files.iter().map(|f| f.path.clone()).collect();
     let summary_md = format_enriched_pr_summary(&SummaryReport {
         status: &filtered.status,
@@ -858,13 +904,14 @@ pub async fn execute_review_with_token(
         inline_findings: &filtered.inline_findings,
         fallback_findings: &filtered.summary_fallback_findings,
         pr_collisions: &pr_collisions,
+        challenger_notes: &challenger_notes,
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: resolved_threads,
         model_name: &model_label,
         language: &config.language,
         fix_advisor: Some(&config.fix_advisor),
+        review_usage,
     });
-    let elapsed = started.elapsed();
 
     if dry_run || gh_ctx.is_none() {
         println!("{summary_md}");
@@ -897,12 +944,14 @@ pub async fn execute_review_with_token(
                     inline_findings: &filtered.inline_findings,
                     fallback_findings: &filtered.summary_fallback_findings,
                     pr_collisions: &pr_collisions,
+                    challenger_notes: &challenger_notes,
                     deduplicated_count: filtered.trace.dropped_duplicate_existing,
                     resolved_threads_count: resolved_threads,
                     model_name: &model_label,
                     language: &config.language,
                     suggestions_enabled: config.suggestions_enabled,
                     fix_advisor: Some(&config.fix_advisor),
+                    review_usage,
                 },
             )
             .await?;

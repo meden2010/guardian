@@ -124,6 +124,40 @@ pub struct PrCollision {
     pub overlapping_files: Vec<String>,
 }
 
+/// Aggregated real token and latency metrics for Guardian's own review execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewUsageMetrics {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub duration_ms: u64,
+    pub llm_calls: usize,
+}
+
+impl ReviewUsageMetrics {
+    pub fn total_tokens(&self) -> u64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+/// Verdict produced by Guardian Challenger when validating another bot reviewer's comment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengerVerdict {
+    Valid,
+    FlawedFix,
+    FalsePositive,
+}
+
+/// Validation result for an external bot reviewer comment on the same PR.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChallengerNote {
+    pub reviewer: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub verdict: ChallengerVerdict,
+    pub summary: String,
+}
+
 /// Optional repository-specific rule declared in `.guardian.yml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TeamRule {

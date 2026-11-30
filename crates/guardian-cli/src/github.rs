@@ -10,7 +10,8 @@ use guardian_core::filter::{
 };
 use guardian_core::fingerprint::extract_fingerprints;
 use guardian_core::types::{
-    FixAdvisorConfig, PrCollision, PrMetadata, ReviewStatus, SkipFileReason, ValidatedFinding,
+    ChallengerNote, FixAdvisorConfig, PrCollision, PrMetadata, ReviewStatus, ReviewUsageMetrics,
+    SkipFileReason, ValidatedFinding,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::{Client, StatusCode};
@@ -26,12 +27,24 @@ pub struct PublishReviewParams<'a> {
     pub inline_findings: &'a [ValidatedFinding],
     pub fallback_findings: &'a [ValidatedFinding],
     pub pr_collisions: &'a [PrCollision],
+    pub challenger_notes: &'a [ChallengerNote],
     pub deduplicated_count: usize,
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
     pub language: &'a str,
     pub suggestions_enabled: bool,
     pub fix_advisor: Option<&'a FixAdvisorConfig>,
+    pub review_usage: Option<ReviewUsageMetrics>,
+}
+
+/// Review comment posted by another bot reviewer on the PR (e.g. CodeRabbit, Copilot, Qodo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalBotComment {
+    pub id: u64,
+    pub reviewer: String,
+    pub path: String,
+    pub line: Option<u32>,
+    pub body: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -572,11 +585,13 @@ impl GitHubClient {
             inline_findings: &[],
             fallback_findings: &[],
             pr_collisions: &[],
+            challenger_notes: &[],
             deduplicated_count: 0,
             resolved_threads_count: 0,
             model_name,
             language,
             fix_advisor: None,
+            review_usage: None,
         });
         let _ = self.upsert_summary_comment(pr, &md).await;
     }
@@ -666,6 +681,71 @@ impl GitHubClient {
         }
 
         collisions
+    }
+
+    /// Fetches up to 8 inline review comments posted by external bot reviewers (non-Guardian).
+    /// Degrades gracefully to an empty list on any API error.
+    pub async fn fetch_external_bot_comments(&self, pr: &PrRef) -> Vec<ExternalBotComment> {
+        let url = format!(
+            "{}/repos/{}/{}/pulls/{}/comments?per_page=50",
+            self.api_base, pr.owner, pr.repo, pr.number
+        );
+        let Ok(resp) = self
+            .http
+            .get(&url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await
+        else {
+            return Vec::new();
+        };
+        if !resp.status().is_success() {
+            return Vec::new();
+        }
+
+        #[derive(Deserialize)]
+        struct BotUser {
+            #[serde(default)]
+            login: String,
+            #[serde(rename = "type", default)]
+            kind: String,
+        }
+        #[derive(Deserialize)]
+        struct PullCommentItem {
+            id: u64,
+            #[serde(default)]
+            path: String,
+            #[serde(default)]
+            line: Option<u32>,
+            #[serde(default)]
+            body: String,
+            user: Option<BotUser>,
+        }
+
+        let items: Vec<PullCommentItem> = resp.json().await.unwrap_or_default();
+        items
+            .into_iter()
+            .filter(|c| {
+                !c.body.contains("<!-- guardian:fp=")
+                    && !c.body.contains("<!-- guardian:summary:")
+                    && c.user.as_ref().is_some_and(|u| {
+                        u.kind == "Bot" || u.login.to_ascii_lowercase().ends_with("[bot]")
+                    })
+            })
+            .take(8)
+            .map(|c| ExternalBotComment {
+                id: c.id,
+                reviewer: c
+                    .user
+                    .map(|u| u.login)
+                    .unwrap_or_else(|| "external-bot".to_string()),
+                path: c.path,
+                line: c.line,
+                body: c.body,
+            })
+            .collect()
     }
 
     /// Atomically publishes inline review comments + upserts the single fixed summary comment.
@@ -760,11 +840,13 @@ impl GitHubClient {
             inline_findings: effective_inline,
             fallback_findings: &combined_fallback,
             pr_collisions: params.pr_collisions,
+            challenger_notes: params.challenger_notes,
             deduplicated_count: params.deduplicated_count,
             resolved_threads_count: params.resolved_threads_count,
             model_name: params.model_name,
             language: params.language,
             fix_advisor: params.fix_advisor,
+            review_usage: params.review_usage,
         });
         self.upsert_summary_comment(pr, &summary_md).await?;
 
@@ -998,12 +1080,14 @@ mod tests {
                     inline_findings: &[],
                     fallback_findings: &[],
                     pr_collisions: &[],
+                    challenger_notes: &[],
                     deduplicated_count: 0,
                     resolved_threads_count: 0,
                     model_name: "qwen2.5-coder:14b",
                     language: "es",
                     suggestions_enabled: true,
                     fix_advisor: None,
+                    review_usage: None,
                 },
             )
             .await
@@ -1124,12 +1208,14 @@ mod tests {
                     inline_findings: &[finding],
                     fallback_findings: &[],
                     pr_collisions: &[],
+                    challenger_notes: &[],
                     deduplicated_count: 0,
                     resolved_threads_count: 0,
                     model_name: "qwen2.5-coder:14b",
                     language: "es",
                     suggestions_enabled: true,
                     fix_advisor: None,
+                    review_usage: None,
                 },
             )
             .await

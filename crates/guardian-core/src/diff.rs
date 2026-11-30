@@ -103,34 +103,7 @@ pub fn parse_unified_diff(raw_diff: &str, config: &ReviewConfig) -> ParsedDiff {
 impl ParsedDiff {
     /// Renders the kept diff with explicit right-side line numbers so the LLM cites exact lines.
     pub fn render_for_prompt(&self) -> String {
-        let mut out = String::new();
-        for file in &self.files {
-            out.push_str("--- a/");
-            out.push_str(&file.path);
-            out.push('\n');
-            out.push_str("+++ b/");
-            out.push_str(&file.path);
-            out.push('\n');
-            for hunk in &file.hunks {
-                out.push_str(&hunk.header);
-                out.push('\n');
-                for line in &hunk.lines {
-                    match (line.kind, line.new_lineno) {
-                        (DiffLineKind::Added, Some(n)) => {
-                            out.push_str(&format!("{n:>5} | +{}\n", line.content));
-                        }
-                        (DiffLineKind::Context, Some(n)) => {
-                            out.push_str(&format!("{n:>5} |  {}\n", line.content));
-                        }
-                        (DiffLineKind::Removed, _) => {
-                            out.push_str(&format!("      | -{}\n", line.content));
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        out
+        render_files_for_prompt(&self.files)
     }
 
     /// Deterministically validates `(path, line, code_snippet)` against the parsed diff.
@@ -201,6 +174,38 @@ impl ParsedDiff {
 
         DiffMatch::SnippetMismatch
     }
+}
+
+/// Renders a slice of `FileDiff` entries into Guardian's line-numbered prompt format.
+pub fn render_files_for_prompt(files: &[FileDiff]) -> String {
+    let mut out = String::new();
+    for file in files {
+        out.push_str("--- a/");
+        out.push_str(&file.path);
+        out.push('\n');
+        out.push_str("+++ b/");
+        out.push_str(&file.path);
+        out.push('\n');
+        for hunk in &file.hunks {
+            out.push_str(&hunk.header);
+            out.push('\n');
+            for line in &hunk.lines {
+                match (line.kind, line.new_lineno) {
+                    (DiffLineKind::Added, Some(n)) => {
+                        out.push_str(&format!("{n:>5} | +{}\n", line.content));
+                    }
+                    (DiffLineKind::Context, Some(n)) => {
+                        out.push_str(&format!("{n:>5} |  {}\n", line.content));
+                    }
+                    (DiffLineKind::Removed, _) => {
+                        out.push_str(&format!("      | -{}\n", line.content));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn snippet_matches(line_content: &str, normalized_snippet: &str) -> bool {

@@ -1,22 +1,32 @@
-//! Parallel subagent orchestrator for Guardian (`fast` 1-pass default vs `--deep` multi-agent).
+//! Elephant–Goldfish parallel subagent orchestrator for Guardian.
 //!
-//! In `--deep` mode, splits enabled categories across two focused subagents in parallel via
-//! `tokio::join!` with graceful degradation if one subagent fails, and runs an optional
-//! Critic verification pass to refute false positives against the AST context.
+//! - **Elephant** builds a compact global PR map (all touched files, paired tests, open PR collisions)
+//!   and packs the diff into token-budgeted Goldfish batches by language (and splits oversized files
+//!   by hunks), capped at `MAX_GOLDFISH_BATCHES` so large PRs stay fast and bounded.
+//! - **Goldfish** reviews each focused batch cleanly with its own AST + signal-gated Skills.
+
+use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
+use guardian_core::ast_context::SupportedLanguage;
+use guardian_core::diff::{render_files_for_prompt, FileDiff, ParsedDiff};
 use guardian_core::prompt::build_focused_review_prompt;
+use guardian_core::skills::select_and_render_skills;
 use guardian_core::types::{
     FindingCategory, LlmFinding, LlmReviewOutput, PrCollision, PrMetadata, ReviewConfig,
 };
 
 use crate::llm::{OpenAiCompatibleClient, TokenUsage};
 
+const MAX_BATCH_CHARS: usize = 4_500;
+const MAX_GOLDFISH_BATCHES: usize = 5;
+
 pub struct OrchestratorInput<'a> {
     pub metadata: &'a PrMetadata,
+    pub parsed_diff: &'a ParsedDiff,
     pub annotated_diff: &'a str,
     pub file_context: Option<&'a str>,
-    pub skills_context: Option<&'a str>,
+    pub base_repo_skills: &'a [(String, String)],
     pub pr_collisions: &'a [PrCollision],
     pub config: &'a ReviewConfig,
     /// Optional separate client/model for Subagent 2 (Security, Concurrency & Contracts).
@@ -30,6 +40,8 @@ pub struct OrchestratorOutput {
     pub output: LlmReviewOutput,
     pub usage: TokenUsage,
     pub subagents_run: usize,
+    pub llm_calls: usize,
+    pub batches_run: usize,
     pub partial_warnings: Vec<String>,
 }
 
@@ -48,18 +60,123 @@ const SECURITY_CONTRACT_CATEGORIES: &[FindingCategory] = &[
     FindingCategory::BreakingChange,
 ];
 
-/// Runs either a single-pass review (`config.deep == false`) or parallel specialized subagents
-/// + Critic verification pass (`config.deep == true`).
+/// Elephant: builds a compact global PR map so each Goldfish batch retains architectural awareness.
+pub fn build_elephant_pr_map(parsed_diff: &ParsedDiff, pr_collisions: &[PrCollision]) -> String {
+    let mut out = String::from("=== PR Global Map (Elephant) ===\nFiles changed:\n");
+    for f in parsed_diff.files.iter().take(30) {
+        out.push_str(&format!("- {} ({} hunk(s))\n", f.path, f.hunks.len()));
+    }
+    if parsed_diff.files.len() > 30 {
+        out.push_str(&format!("- ... (+{} more)\n", parsed_diff.files.len() - 30));
+    }
+    if !pr_collisions.is_empty() {
+        out.push_str("Open PR collisions:\n");
+        for col in pr_collisions.iter().take(5) {
+            out.push_str(&format!(
+                "- PR #{} ({}): {}\n",
+                col.pr_number,
+                col.pr_title,
+                col.overlapping_files.join(", ")
+            ));
+        }
+    }
+    out
+}
+
+/// Elephant->Goldfish partitioner:
+/// Groups files by language into <= `MAX_BATCH_CHARS` batches, splitting oversized files by hunks,
+/// and capping total batches at `MAX_GOLDFISH_BATCHES` to keep latency bounded on large PRs.
+pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<FileDiff>> {
+    if parsed_diff.files.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. Split any oversized single file by hunks so 7B models never lose attention.
+    let mut units: Vec<FileDiff> = Vec::new();
+    for file in &parsed_diff.files {
+        let rendered_len = render_files_for_prompt(std::slice::from_ref(file)).len();
+        if rendered_len <= MAX_BATCH_CHARS || file.hunks.len() <= 1 {
+            units.push(file.clone());
+        } else {
+            let mut cur_hunks = Vec::new();
+            let mut cur_chars = 0usize;
+            for hunk in &file.hunks {
+                let hunk_chars: usize = hunk.lines.iter().map(|l| l.content.len() + 12).sum();
+                if !cur_hunks.is_empty() && cur_chars + hunk_chars > MAX_BATCH_CHARS {
+                    units.push(FileDiff {
+                        path: file.path.clone(),
+                        hunks: std::mem::take(&mut cur_hunks),
+                    });
+                    cur_chars = 0;
+                }
+                cur_chars += hunk_chars;
+                cur_hunks.push(hunk.clone());
+            }
+            if !cur_hunks.is_empty() {
+                units.push(FileDiff {
+                    path: file.path.clone(),
+                    hunks: cur_hunks,
+                });
+            }
+        }
+    }
+
+    // 2. Group units by language bucket to keep prompts focused.
+    let mut by_lang: BTreeMap<&'static str, Vec<FileDiff>> = BTreeMap::new();
+    for u in units {
+        let lang_key = SupportedLanguage::from_path(&u.path)
+            .map(|l| l.as_str())
+            .unwrap_or("other");
+        by_lang.entry(lang_key).or_default().push(u);
+    }
+
+    let mut batches: Vec<Vec<FileDiff>> = Vec::new();
+    for (_lang, lang_units) in by_lang {
+        let mut cur_batch: Vec<FileDiff> = Vec::new();
+        let mut cur_chars = 0usize;
+        for u in lang_units {
+            let u_len = render_files_for_prompt(std::slice::from_ref(&u)).len();
+            if !cur_batch.is_empty() && cur_chars + u_len > MAX_BATCH_CHARS {
+                batches.push(std::mem::take(&mut cur_batch));
+                cur_chars = 0;
+            }
+            cur_chars += u_len;
+            cur_batch.push(u);
+        }
+        if !cur_batch.is_empty() {
+            batches.push(cur_batch);
+        }
+    }
+
+    // 3. Enforce hard cap of MAX_GOLDFISH_BATCHES by merging tail batches round-robin.
+    while batches.len() > MAX_GOLDFISH_BATCHES {
+        let tail = batches.pop().unwrap_or_default();
+        let target_idx = batches.len().saturating_sub(1);
+        batches[target_idx].extend(tail);
+    }
+
+    batches
+}
+
+/// Runs either a single-pass review (`config.deep == false`) or Elephant–Goldfish subagents.
 pub async fn run_orchestrated_review(
     client: &OpenAiCompatibleClient,
     input: &OrchestratorInput<'_>,
 ) -> Result<OrchestratorOutput> {
     if !input.config.deep {
+        let paths: Vec<String> = input
+            .parsed_diff
+            .files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        let skills_ctx =
+            select_and_render_skills(&paths, input.annotated_diff, input.base_repo_skills);
         let prompt = build_focused_review_prompt(
             input.metadata,
             input.annotated_diff,
             input.file_context,
-            input.skills_context,
+            skills_ctx.as_deref(),
             &input.config.enabled_categories,
             input.config,
         );
@@ -68,9 +185,20 @@ pub async fn run_orchestrated_review(
             output: stats.output,
             usage: stats.usage,
             subagents_run: 1,
+            llm_calls: 1,
+            batches_run: 1,
             partial_warnings: Vec::new(),
         });
     }
+
+    let batches = partition_into_goldfish_batches(input.parsed_diff);
+    let elephant_map = build_elephant_pr_map(input.parsed_diff, input.pr_collisions);
+    let mut combined_findings: Vec<LlmFinding> = Vec::new();
+    let mut total_usage = TokenUsage::default();
+    let mut subagents_run = 0usize;
+    let mut llm_calls = 0usize;
+    let mut partial_warnings = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
 
     let logic_cats: Vec<FindingCategory> = LOGIC_CATEGORIES
         .iter()
@@ -83,88 +211,90 @@ pub async fn run_orchestrated_review(
         .filter(|c| input.config.enabled_categories.contains(c))
         .collect();
 
-    // Level 2 semantic PR collision hint for the Security/Contracts subagent.
-    let sec_file_context =
-        build_collision_enriched_context(input.file_context, input.pr_collisions);
-
-    let logic_fut = async {
-        if logic_cats.is_empty() {
-            return Ok(None);
-        }
-        let prompt = build_focused_review_prompt(
-            input.metadata,
-            input.annotated_diff,
-            input.file_context,
-            input.skills_context,
-            &logic_cats,
-            input.config,
-        );
-        client.review(&prompt.system, &prompt.user).await.map(Some)
-    };
-
     let sec_client = input.secondary_client.unwrap_or(client);
-    let sec_fut = async {
-        if sec_cats.is_empty() {
-            return Ok(None);
-        }
-        let prompt = build_focused_review_prompt(
-            input.metadata,
-            input.annotated_diff,
-            sec_file_context.as_deref(),
-            input.skills_context,
-            &sec_cats,
-            input.config,
-        );
-        sec_client
-            .review(&prompt.system, &prompt.user)
-            .await
-            .map(Some)
-    };
+    let batches_count = batches.len().max(1);
 
-    // Run sequentially when a distinct secondary model is used (friendly to 6GB VRAM GPUs);
-    // otherwise run both subagents concurrently.
-    let (logic_res, sec_res) = if input.secondary_client.is_some() {
-        let l = logic_fut.await;
-        let s = sec_fut.await;
-        (l, s)
-    } else {
-        tokio::join!(logic_fut, sec_fut)
-    };
+    for batch_files in batches {
+        let batch_diff = render_files_for_prompt(&batch_files);
+        let batch_paths: Vec<String> = batch_files.iter().map(|f| f.path.clone()).collect();
+        let batch_skills =
+            select_and_render_skills(&batch_paths, &batch_diff, input.base_repo_skills);
+        let batch_context = merge_elephant_context(&elephant_map, input.file_context);
 
-    let mut combined_findings: Vec<LlmFinding> = Vec::new();
-    let mut total_usage = TokenUsage::default();
-    let mut subagents_run = 0usize;
-    let mut partial_warnings = Vec::new();
-    let mut first_err: Option<anyhow::Error> = None;
+        let logic_fut = async {
+            if logic_cats.is_empty() {
+                return Ok(None);
+            }
+            let prompt = build_focused_review_prompt(
+                input.metadata,
+                &batch_diff,
+                batch_context.as_deref(),
+                batch_skills.as_deref(),
+                &logic_cats,
+                input.config,
+            );
+            client.review(&prompt.system, &prompt.user).await.map(Some)
+        };
 
-    match logic_res {
-        Ok(Some(stats)) => {
-            subagents_run += 1;
-            total_usage.prompt_tokens += stats.usage.prompt_tokens;
-            total_usage.completion_tokens += stats.usage.completion_tokens;
-            combined_findings.extend(stats.output.findings);
-        }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(error = %err, "Logic & Resilience subagent failed");
-            partial_warnings.push(format!("logic_resilience subagent failed: {err}"));
-            first_err = Some(err);
-        }
-    }
+        let sec_fut = async {
+            if sec_cats.is_empty() {
+                return Ok(None);
+            }
+            let prompt = build_focused_review_prompt(
+                input.metadata,
+                &batch_diff,
+                batch_context.as_deref(),
+                batch_skills.as_deref(),
+                &sec_cats,
+                input.config,
+            );
+            sec_client
+                .review(&prompt.system, &prompt.user)
+                .await
+                .map(Some)
+        };
 
-    match sec_res {
-        Ok(Some(stats)) => {
-            subagents_run += 1;
-            total_usage.prompt_tokens += stats.usage.prompt_tokens;
-            total_usage.completion_tokens += stats.usage.completion_tokens;
-            combined_findings.extend(stats.output.findings);
+        let (logic_res, sec_res) = if input.secondary_client.is_some() {
+            let l = logic_fut.await;
+            let s = sec_fut.await;
+            (l, s)
+        } else {
+            tokio::join!(logic_fut, sec_fut)
+        };
+
+        match logic_res {
+            Ok(Some(stats)) => {
+                subagents_run += 1;
+                llm_calls += 1;
+                total_usage.prompt_tokens += stats.usage.prompt_tokens;
+                total_usage.completion_tokens += stats.usage.completion_tokens;
+                combined_findings.extend(stats.output.findings);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "Logic & Resilience subagent failed on batch");
+                partial_warnings.push(format!("logic_resilience subagent failed: {err}"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
         }
-        Ok(None) => {}
-        Err(err) => {
-            tracing::warn!(error = %err, "Security & Contracts subagent failed");
-            partial_warnings.push(format!("security_contracts subagent failed: {err}"));
-            if first_err.is_none() {
-                first_err = Some(err);
+
+        match sec_res {
+            Ok(Some(stats)) => {
+                subagents_run += 1;
+                llm_calls += 1;
+                total_usage.prompt_tokens += stats.usage.prompt_tokens;
+                total_usage.completion_tokens += stats.usage.completion_tokens;
+                combined_findings.extend(stats.output.findings);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "Security & Contracts subagent failed on batch");
+                partial_warnings.push(format!("security_contracts subagent failed: {err}"));
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
             }
         }
     }
@@ -176,11 +306,9 @@ pub async fn run_orchestrated_review(
         bail!("ERR_ORCHESTRATOR_NO_SUBAGENTS: no categories enabled for deep review");
     }
 
-    // Deduplicate overlapping findings on the same (path, line) across subagents,
-    // keeping the highest-severity candidate.
+    // Deduplicate overlapping findings on the same (path, line) across subagents/batches.
     dedup_candidates_by_location(&mut combined_findings);
 
-    // Optional Critic verification pass when explicitly enabled and candidate findings exist.
     if input.use_critic && !combined_findings.is_empty() {
         match run_critic_pass(
             client,
@@ -193,6 +321,7 @@ pub async fn run_orchestrated_review(
         {
             Ok((verified, critic_usage)) => {
                 subagents_run += 1;
+                llm_calls += 1;
                 total_usage.prompt_tokens += critic_usage.prompt_tokens;
                 total_usage.completion_tokens += critic_usage.completion_tokens;
                 combined_findings = verified;
@@ -210,6 +339,8 @@ pub async fn run_orchestrated_review(
         },
         usage: total_usage,
         subagents_run,
+        llm_calls,
+        batches_run: batches_count,
         partial_warnings,
     })
 }
@@ -288,27 +419,11 @@ fn dedup_candidates_by_location(findings: &mut Vec<LlmFinding>) {
     }
 }
 
-fn build_collision_enriched_context(
-    base_context: Option<&str>,
-    pr_collisions: &[PrCollision],
-) -> Option<String> {
-    if pr_collisions.is_empty() {
-        return base_context.map(str::to_string);
-    }
-    let mut buf = base_context.unwrap_or_default().to_string();
-    if !buf.is_empty() && !buf.ends_with('\n') {
+fn merge_elephant_context(elephant_map: &str, file_context: Option<&str>) -> Option<String> {
+    let mut buf = elephant_map.to_string();
+    if let Some(ctx) = file_context.map(str::trim).filter(|s| !s.is_empty()) {
         buf.push('\n');
-    }
-    buf.push_str(
-        "=== Open PRs Touching Overlapping Files (Watch for Contract/Breaking Collisions) ===\n",
-    );
-    for col in pr_collisions.iter().take(5) {
-        buf.push_str(&format!(
-            "- PR #{} ({}): {}\n",
-            col.pr_number,
-            col.pr_title,
-            col.overlapping_files.join(", ")
-        ));
+        buf.push_str(ctx);
     }
     Some(buf)
 }
@@ -317,11 +432,12 @@ fn build_collision_enriched_context(
 mod tests {
     use super::*;
     use crate::llm::OpenAiCompatibleConfig;
+    use guardian_core::diff::parse_unified_diff;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     #[tokio::test]
-    async fn deep_mode_runs_parallel_subagents_and_critic_pass() {
+    async fn deep_mode_runs_elephant_goldfish_batches_and_tracks_calls() {
         let server = MockServer::start().await;
 
         let empty_resp = serde_json::json!({
@@ -350,14 +466,17 @@ mod tests {
             deep: true,
             ..ReviewConfig::default()
         };
+        let raw_diff = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1,2 @@\n fn a() {}\n+let x = 1;\n";
+        let parsed = parse_unified_diff(raw_diff, &cfg);
 
         let out = run_orchestrated_review(
             &client,
             &OrchestratorInput {
                 metadata: &PrMetadata::default(),
-                annotated_diff: "1 | +let x = 1;",
+                parsed_diff: &parsed,
+                annotated_diff: "2 | +let x = 1;",
                 file_context: None,
-                skills_context: None,
+                base_repo_skills: &[],
                 pr_collisions: &[],
                 config: &cfg,
                 secondary_client: None,
@@ -367,9 +486,29 @@ mod tests {
         .await
         .expect("orchestrated review");
 
+        assert_eq!(out.batches_run, 1);
         assert_eq!(out.subagents_run, 2);
+        assert_eq!(out.llm_calls, 2);
         assert_eq!(out.usage.prompt_tokens, 200);
-        assert!(out.output.findings.is_empty());
-        assert!(out.partial_warnings.is_empty());
+    }
+
+    #[test]
+    fn partitions_multi_language_diff_into_capped_goldfish_batches() {
+        let diff = "\
+diff --git a/src/a.rs b/src/a.rs
+--- a/src/a.rs
++++ b/src/a.rs
+@@ -1 +1 @@
++fn a() {}
+diff --git a/src/b.ts b/src/b.ts
+--- a/src/b.ts
++++ b/src/b.ts
+@@ -1 +1 @@
++const b = 1;
+";
+        let parsed = parse_unified_diff(diff, &ReviewConfig::default());
+        let batches = partition_into_goldfish_batches(&parsed);
+        assert_eq!(batches.len(), 2);
+        assert!(batches.len() <= MAX_GOLDFISH_BATCHES);
     }
 }

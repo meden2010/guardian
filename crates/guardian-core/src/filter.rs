@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use crate::diff::{DiffMatch, ParsedDiff};
 use crate::fingerprint::{compute_fingerprint, format_fp_marker};
 use crate::types::{
-    DropReason, DroppedFinding, FilterTrace, FixAdvisorConfig, LlmFinding, PrCollision,
-    ReviewConfig, ReviewStatus, Severity, SkipFileReason, ValidatedFinding,
+    ChallengerNote, ChallengerVerdict, DropReason, DroppedFinding, FilterTrace, FixAdvisorConfig,
+    LlmFinding, PrCollision, ReviewConfig, ReviewStatus, ReviewUsageMetrics, Severity,
+    SkipFileReason, ValidatedFinding,
 };
 
 pub const SUMMARY_MARKER: &str = "<!-- guardian:summary:v1 -->";
@@ -22,11 +23,13 @@ pub struct SummaryReport<'a> {
     pub inline_findings: &'a [ValidatedFinding],
     pub fallback_findings: &'a [ValidatedFinding],
     pub pr_collisions: &'a [PrCollision],
+    pub challenger_notes: &'a [ChallengerNote],
     pub deduplicated_count: usize,
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
     pub language: &'a str,
     pub fix_advisor: Option<&'a FixAdvisorConfig>,
+    pub review_usage: Option<ReviewUsageMetrics>,
 }
 
 #[derive(Debug, Clone)]
@@ -428,7 +431,26 @@ fn is_applicable_code_suggestion(sugg: &str, finding: &ValidatedFinding) -> bool
         "asegúrate ",
         "validar ",
     ];
-    !prose_prefixes.iter().any(|p| lower.starts_with(p))
+    if prose_prefixes.iter().any(|p| lower.starts_with(p)) {
+        return false;
+    }
+
+    // Reject obvious cross-language syntax hallucinations (e.g. C/JS ternary `? :` in Go/Python/Rust).
+    let ext = finding
+        .path
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let has_c_ternary = trimmed.contains(" ? ") && trimmed.contains(" : ");
+    if matches!(ext.as_str(), "go" | "py" | "rs") && has_c_ternary {
+        return false;
+    }
+    if matches!(ext.as_str(), "py" | "rs" | "go") && trimmed.contains("===") {
+        return false;
+    }
+
+    true
 }
 
 /// Formats the fixed PR summary comment (`<!-- guardian:summary:v1 -->`) with GitHub Alerts.
@@ -706,6 +728,75 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
         String::new()
     };
 
+    let challenger_block = if !report.challenger_notes.is_empty() {
+        let heading = if is_es {
+            "⚔️ **Validación de otros reviewers:**"
+        } else {
+            "⚔️ **External reviewer check:**"
+        };
+        let mut buf = format!(">\n> {heading}\n");
+        for note in report.challenger_notes.iter().take(8) {
+            let loc = match note.line {
+                Some(ln) => format!("`{}:{ln}`", note.path),
+                None => format!("`{}`", note.path),
+            };
+            match note.verdict {
+                ChallengerVerdict::Valid => {
+                    let lbl = if is_es { "Validado" } else { "Validated" };
+                    buf.push_str(&format!(
+                        "> - ✅ **{lbl}** (`{}` en {loc})\n",
+                        note.reviewer
+                    ));
+                }
+                ChallengerVerdict::FlawedFix => {
+                    let lbl = if is_es {
+                        "Riesgo en sugerencia"
+                    } else {
+                        "Flawed suggestion"
+                    };
+                    buf.push_str(&format!(
+                        "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
+                        note.reviewer, note.summary
+                    ));
+                }
+                ChallengerVerdict::FalsePositive => {
+                    let lbl = if is_es {
+                        "Falso positivo detectado"
+                    } else {
+                        "False positive flagged"
+                    };
+                    buf.push_str(&format!(
+                        "> - ⚠️ **{lbl}** (`{}` en {loc}): {}\n",
+                        note.reviewer, note.summary
+                    ));
+                }
+            }
+        }
+        buf
+    } else {
+        String::new()
+    };
+
+    let usage_rows = if let Some(u) = report.review_usage {
+        let (tok_lbl, dur_lbl) = if is_es {
+            ("Tokens de revisión (Guardian)", "Duración")
+        } else {
+            ("Review tokens (Guardian)", "Duration")
+        };
+        let secs = (u.duration_ms as f64) / 1000.0;
+        let calls_word = if is_es { "llamadas LLM" } else { "LLM calls" };
+        format!(
+            "> | **{tok_lbl}** | {} in + {} out = **{} total** |\n\
+             > | **{dur_lbl}** | {secs:.2}s ({} {calls_word}) |\n",
+            u.prompt_tokens,
+            u.completion_tokens,
+            u.total_tokens(),
+            u.llm_calls,
+        )
+    } else {
+        String::new()
+    };
+
     let mut out = format!(
         "{SUMMARY_MARKER}\n\
          > [!{alert}]\n\
@@ -714,6 +805,7 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
          > {headline}\n\
          {impact_block}\
          {collision_block}\
+         {challenger_block}\
          {severity_block}\
          >\n\
          > <details>\n\
@@ -728,6 +820,7 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
          {dedup_row}\
          {resolved_row}\
          > | **{r_model}** | `{model_name}` |\n\
+         {usage_rows}\
          > </details>\n",
         model_name = report.model_name
     );
@@ -1009,11 +1102,18 @@ diff --git a/src/lib.rs b/src/lib.rs
             inline_findings: &[finding],
             fallback_findings: &[],
             pr_collisions: &collisions,
+            challenger_notes: &[],
             deduplicated_count: 2,
             resolved_threads_count: 1,
             model_name: "qwen2.5-coder:7b",
             language: "es",
             fix_advisor: None,
+            review_usage: Some(ReviewUsageMetrics {
+                prompt_tokens: 1200,
+                completion_tokens: 240,
+                duration_ms: 4500,
+                llm_calls: 2,
+            }),
         });
 
         assert!(summary.starts_with(SUMMARY_MARKER));

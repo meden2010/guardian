@@ -136,6 +136,48 @@ impl OpenAiCompatibleClient {
         }
     }
 
+    /// Sends a raw JSON-mode chat request with automatic fallback-model support.
+    pub async fn chat_json(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<(String, TokenUsage)> {
+        let msgs = || {
+            vec![
+                ChatMessage {
+                    role: "system",
+                    content: system_prompt,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: user_prompt,
+                },
+            ]
+        };
+        match self.send_chat(&self.cfg.model, msgs()).await {
+            Ok(res) => Ok(res),
+            Err(primary_err) => {
+                if let Some(fb) = self
+                    .cfg
+                    .fallback_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && *m != self.cfg.model)
+                {
+                    tracing::warn!(
+                        primary = %self.cfg.model,
+                        fallback = %fb,
+                        error = %primary_err,
+                        "Primary model failed in chat_json; falling back"
+                    );
+                    self.send_chat(fb, msgs()).await
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
     pub async fn review(&self, system_prompt: &str, user_prompt: &str) -> Result<LlmCallStats> {
         match self
             .review_with_model(&self.cfg.model, system_prompt, user_prompt)
