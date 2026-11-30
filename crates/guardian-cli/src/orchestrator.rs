@@ -91,6 +91,12 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
         return Vec::new();
     }
 
+    // Fast path: if the entire PR diff fits in a single Goldfish batch, keep it together
+    // to avoid unnecessary LLM calls and VRAM model swaps on multi-language small PRs.
+    if render_files_for_prompt(&parsed_diff.files).len() <= MAX_BATCH_CHARS {
+        return vec![parsed_diff.files.clone()];
+    }
+
     // 1. Split any oversized single file by hunks so 7B models never lose attention.
     let mut units: Vec<FileDiff> = Vec::new();
     for file in &parsed_diff.files {
@@ -494,7 +500,7 @@ mod tests {
 
     #[test]
     fn partitions_multi_language_diff_into_capped_goldfish_batches() {
-        let diff = "\
+        let small_diff = "\
 diff --git a/src/a.rs b/src/a.rs
 --- a/src/a.rs
 +++ b/src/a.rs
@@ -506,9 +512,20 @@ diff --git a/src/b.ts b/src/b.ts
 @@ -1 +1 @@
 +const b = 1;
 ";
-        let parsed = parse_unified_diff(diff, &ReviewConfig::default());
-        let batches = partition_into_goldfish_batches(&parsed);
-        assert_eq!(batches.len(), 2);
-        assert!(batches.len() <= MAX_GOLDFISH_BATCHES);
+        let small_parsed = parse_unified_diff(small_diff, &ReviewConfig::default());
+        let small_batches = partition_into_goldfish_batches(&small_parsed);
+        assert_eq!(small_batches.len(), 1);
+
+        let padding_rs = "let x = 1;\n".repeat(300);
+        let padding_ts = "const y = 1;\n".repeat(300);
+        let large_diff = format!(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1,300 @@\n{}\ndiff --git a/src/b.ts b/src/b.ts\n--- a/src/b.ts\n+++ b/src/b.ts\n@@ -1 +1,300 @@\n{}\n",
+            padding_rs.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"),
+            padding_ts.lines().map(|l| format!("+{l}")).collect::<Vec<_>>().join("\n"),
+        );
+        let large_parsed = parse_unified_diff(&large_diff, &ReviewConfig::default());
+        let large_batches = partition_into_goldfish_batches(&large_parsed);
+        assert!(large_batches.len() >= 2);
+        assert!(large_batches.len() <= MAX_GOLDFISH_BATCHES);
     }
 }
