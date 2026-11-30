@@ -81,7 +81,7 @@ pub fn build_focused_review_prompt(
          2. DO NOT report formatting, naming, style, general unused/dead-code linter warnings, hardcoded constants/locales that work as designed, speculative business requirements, or generic best-practice advice.\n\
          3. Every finding MUST include a specific, concrete failure `scenario` (exact inputs, exploit, or runtime state that causes a crash, vulnerability, or wrong result).\n\
          4. If the diff has no definite issues in the allowed categories, return `{{\"findings\": []}}`. Silence is strongly preferred over false positives.\n\
-         5. LANGUAGE REQUIREMENT: Write `scenario` and `message` strictly in `{lang}`.\n\
+         5. LANGUAGE REQUIREMENT: Write `scenario` and `message` strictly in `{lang}` (e.g. if `{lang}` is `es`, write them in Spanish even when the code, comments, and PR title are in English).\n\
          6. Cite the exact right-side line number shown before `|` in `<diff>` and copy the exact line text into `code_snippet`.\n\
          7. If `<file_context>` is provided, use it ONLY as read-only reference to check existing guards/validations earlier in the function or cross-file signatures (to avoid false positives and spot contract mismatches). ONLY report findings on lines present in `<diff>`.\n\
          8. If `<team_rules>` or `<review_skills>` is provided, apply those repository guidelines strictly to `<diff>`.\n\

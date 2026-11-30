@@ -838,6 +838,7 @@ pub async fn execute_review_with_token(
         resolved_threads_count: resolved_threads,
         model_name: &model_label,
         language: &config.language,
+        fix_advisor: Some(&config.fix_advisor),
     });
     let elapsed = started.elapsed();
 

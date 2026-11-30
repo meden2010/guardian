@@ -576,6 +576,7 @@ impl GitHubClient {
             resolved_threads_count: 0,
             model_name,
             language,
+            fix_advisor: None,
         });
         let _ = self.upsert_summary_comment(pr, &md).await;
     }
@@ -763,6 +764,7 @@ impl GitHubClient {
             resolved_threads_count: params.resolved_threads_count,
             model_name: params.model_name,
             language: params.language,
+            fix_advisor: params.fix_advisor,
         });
         self.upsert_summary_comment(pr, &summary_md).await?;
 

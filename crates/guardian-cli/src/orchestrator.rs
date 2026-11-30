@@ -161,6 +161,10 @@ pub async fn run_orchestrated_review(
         bail!("ERR_ORCHESTRATOR_NO_SUBAGENTS: no categories enabled for deep review");
     }
 
+    // Deduplicate overlapping findings on the same (path, line) across subagents,
+    // keeping the highest-severity candidate.
+    dedup_candidates_by_location(&mut combined_findings);
+
     // Optional Critic verification pass when explicitly enabled and candidate findings exist.
     if input.use_critic && !combined_findings.is_empty() {
         match run_critic_pass(
@@ -238,6 +242,35 @@ async fn run_critic_pass(
 
     let stats = client.review(&system, &user).await?;
     Ok((stats.output.findings, stats.usage))
+}
+
+fn dedup_candidates_by_location(findings: &mut Vec<LlmFinding>) {
+    let mut best_by_loc: std::collections::HashMap<(String, u32), LlmFinding> =
+        std::collections::HashMap::new();
+    let mut order: Vec<(String, u32)> = Vec::new();
+
+    for f in findings.drain(..) {
+        let norm_path = f
+            .path
+            .trim_start_matches("b/")
+            .trim_start_matches("./")
+            .to_string();
+        let key = (norm_path, f.line);
+        if let Some(existing) = best_by_loc.get_mut(&key) {
+            if f.severity > existing.severity {
+                *existing = f;
+            }
+        } else {
+            order.push(key.clone());
+            best_by_loc.insert(key, f);
+        }
+    }
+
+    for key in order {
+        if let Some(f) = best_by_loc.remove(&key) {
+            findings.push(f);
+        }
+    }
 }
 
 fn build_collision_enriched_context(

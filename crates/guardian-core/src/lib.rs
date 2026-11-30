@@ -200,6 +200,7 @@ pub fn finalize_review(
         resolved_threads_count: 0,
         model_name,
         language: &config.language,
+        fix_advisor: Some(&config.fix_advisor),
     });
     (filtered, summary)
 }

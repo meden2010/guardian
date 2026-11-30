@@ -5,8 +5,8 @@ use std::collections::HashSet;
 use crate::diff::{DiffMatch, ParsedDiff};
 use crate::fingerprint::{compute_fingerprint, format_fp_marker};
 use crate::types::{
-    DropReason, DroppedFinding, FilterTrace, LlmFinding, PrCollision, ReviewConfig, ReviewStatus,
-    Severity, SkipFileReason, ValidatedFinding,
+    DropReason, DroppedFinding, FilterTrace, FixAdvisorConfig, LlmFinding, PrCollision,
+    ReviewConfig, ReviewStatus, Severity, SkipFileReason, ValidatedFinding,
 };
 
 pub const SUMMARY_MARKER: &str = "<!-- guardian:summary:v1 -->";
@@ -26,6 +26,7 @@ pub struct SummaryReport<'a> {
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
     pub language: &'a str,
+    pub fix_advisor: Option<&'a FixAdvisorConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -581,16 +582,24 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
             .chain(report.fallback_findings.iter())
             .cloned()
             .collect();
-        let (est_tokens, est_usd) = crate::fix_advisor::estimate_total_fix_cost(
-            &all_findings,
-            &crate::types::FixAdvisorConfig::default(),
-            report.language,
-        );
-        let cost_str = crate::fix_advisor::format_cost_usd(est_usd, false, is_es);
-        let fix_est_line = if is_es {
-            format!("> **Costo estimado de corrección (IA):** ≈{est_tokens} tokens · {cost_str}\n")
+        let default_advisor = FixAdvisorConfig::default();
+        let advisor_cfg = report.fix_advisor.unwrap_or(&default_advisor);
+        let (est_tokens, est_usd) = if advisor_cfg.enabled {
+            crate::fix_advisor::estimate_total_fix_cost(&all_findings, advisor_cfg, report.language)
         } else {
-            format!("> **Estimated AI fix cost:** ≈{est_tokens} tokens · {cost_str}\n")
+            (0, 0.0)
+        };
+        let fix_est_line = if advisor_cfg.enabled {
+            let cost_str = crate::fix_advisor::format_cost_usd(est_usd, false, is_es);
+            if is_es {
+                format!(
+                    "> **Costo estimado de corrección (IA):** ≈{est_tokens} tokens · {cost_str}\n"
+                )
+            } else {
+                format!("> **Estimated AI fix cost:** ≈{est_tokens} tokens · {cost_str}\n")
+            }
+        } else {
+            String::new()
         };
         format!(
             ">\n> **{sev_label}:** 🔴 Critical: **{crit}** · 🟠 High: **{high}** · 🟣 Medium: **{med}** · 🔵 Low: **{low}**\n{fix_est_line}"
@@ -1004,6 +1013,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             resolved_threads_count: 1,
             model_name: "qwen2.5-coder:7b",
             language: "es",
+            fix_advisor: None,
         });
 
         assert!(summary.starts_with(SUMMARY_MARKER));
