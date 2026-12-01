@@ -742,13 +742,16 @@ pub async fn execute_review_with_token(
             Vec::new()
         };
 
-        // Security invariant: ALWAYS read repo skills (`AGENTS.md`) from `base.sha`, NEVER from PR `head.sha`.
+        // Security invariant: ALWAYS read repo skills (`AGENTS.md`, `.guardian/skills/learned.md`)
+        // from `base.sha`, NEVER from PR `head.sha`.
         let mut base_skills: Vec<(String, String)> = Vec::new();
-        if let Ok(Some(agents_md)) = gh
-            .fetch_file_at_ref(&pr_ref, "AGENTS.md", &pr_info.base.sha)
-            .await
-        {
-            base_skills.push(("AGENTS.md".to_string(), agents_md));
+        for skill_path in ["AGENTS.md", ".guardian/skills/learned.md"] {
+            if let Ok(Some(content)) = gh
+                .fetch_file_at_ref(&pr_ref, skill_path, &pr_info.base.sha)
+                .await
+            {
+                base_skills.push((skill_path.to_string(), content));
+            }
         }
 
         (

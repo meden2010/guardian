@@ -436,21 +436,25 @@ fn is_applicable_code_suggestion(sugg: &str, finding: &ValidatedFinding) -> bool
     }
 
     // Reject obvious cross-language syntax hallucinations (e.g. C/JS ternary `? :` in Go/Python/Rust).
-    let ext = finding
-        .path
-        .rsplit('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let has_c_ternary = trimmed.contains(" ? ") && trimmed.contains(" : ");
-    if matches!(ext.as_str(), "go" | "py" | "rs") && has_c_ternary {
-        return false;
-    }
-    if matches!(ext.as_str(), "py" | "rs" | "go") && trimmed.contains("===") {
+    if has_cross_language_syntax_error(&finding.path, trimmed).is_some() {
         return false;
     }
 
     true
+}
+
+/// Detects obvious cross-language syntax errors in a code snippet for `path`
+/// (e.g., C/JS ternary `? :` or `===` inside Go/Python/Rust files).
+pub fn has_cross_language_syntax_error(path: &str, code: &str) -> Option<&'static str> {
+    let ext = path.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let has_c_ternary = code.contains(" ? ") && code.contains(" : ");
+    if matches!(ext.as_str(), "go" | "py" | "rs") && has_c_ternary {
+        return Some("ternary `? :` operator is invalid syntax in this language");
+    }
+    if matches!(ext.as_str(), "py" | "rs" | "go") && code.contains("===") {
+        return Some("strict equality `===` is invalid syntax in this language");
+    }
+    None
 }
 
 /// Formats the fixed PR summary comment (`<!-- guardian:summary:v1 -->`) with GitHub Alerts.

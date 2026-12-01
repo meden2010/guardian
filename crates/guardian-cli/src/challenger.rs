@@ -90,13 +90,31 @@ pub async fn validate_external_bot_comments(
     let mut notes = Vec::new();
     for item in parsed.validations {
         if let Some(orig) = comments.iter().find(|c| c.id == item.id) {
+            let (verdict, summary) = if let Some(reason) =
+                guardian_core::filter::has_cross_language_syntax_error(&orig.path, &orig.body)
+            {
+                let msg = if language.eq_ignore_ascii_case("es") {
+                    format!(
+                        "La sugerencia contiene sintaxis inválida para `{}` ({reason}).",
+                        orig.path
+                    )
+                } else {
+                    format!(
+                        "Suggested code contains invalid syntax for `{}` ({reason}).",
+                        orig.path
+                    )
+                };
+                (ChallengerVerdict::FlawedFix, msg)
+            } else {
+                (item.verdict, item.summary.trim().to_string())
+            };
             notes.push(ChallengerNote {
                 comment_id: Some(orig.id),
                 reviewer: orig.reviewer.clone(),
                 path: orig.path.clone(),
                 line: orig.line,
-                verdict: item.verdict,
-                summary: item.summary.trim().to_string(),
+                verdict,
+                summary,
             });
         }
     }
