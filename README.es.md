@@ -2,7 +2,7 @@
 
 > **Revisor de PRs open source en Rust, *zero-infra* y BYOK** — enfocado estrictamente en bugs lógicos y *edge cases* en tiempo de ejecución respaldados por un escenario de fallo concreto.
 
-[Read in English (README.md)](README.md) · [Privacidad y Datos](PRIVACY.md) · [Modelo de Seguridad](SECURITY.md) · [Contribuir](CONTRIBUTING.md)
+[Read in English (README.md)](README.md) · [Arquitectura y Módulos](docs/ARCHITECTURE.md) · [Privacidad y Datos](PRIVACY.md) · [Modelo de Seguridad](SECURITY.md) · [Contribuir](CONTRIBUTING.md)
 
 <p align="center">
   <img src="assets/guardian-processing.svg" alt="Caballero de Guardian partiendo bugs entrantes" width="336" height="120" />

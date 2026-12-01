@@ -2,7 +2,7 @@
 
 > **Low-noise, zero-infra, BYOK open-source PR code reviewer in Rust** — strictly focused on logical bugs and runtime edge cases backed by a concrete failure scenario.
 
-[Leer en Español (README.es.md)](README.es.md) · [Privacy & Data Handling](PRIVACY.md) · [Security Model](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+[Leer en Español (README.es.md)](README.es.md) · [Architecture & Modules (ES)](docs/ARCHITECTURE.md) · [Privacy & Data Handling](PRIVACY.md) · [Security Model](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 <p align="center">
   <img src="assets/guardian-processing.svg" alt="Guardian knight slicing incoming bugs" width="336" height="120" />
