@@ -151,6 +151,8 @@ pub enum ChallengerVerdict {
 /// Validation result for an external bot reviewer comment on the same PR.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChallengerNote {
+    #[serde(default)]
+    pub comment_id: Option<u64>,
     pub reviewer: String,
     pub path: String,
     pub line: Option<u32>,

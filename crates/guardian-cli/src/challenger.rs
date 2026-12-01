@@ -91,6 +91,7 @@ pub async fn validate_external_bot_comments(
     for item in parsed.validations {
         if let Some(orig) = comments.iter().find(|c| c.id == item.id) {
             notes.push(ChallengerNote {
+                comment_id: Some(orig.id),
                 reviewer: orig.reviewer.clone(),
                 path: orig.path.clone(),
                 line: orig.line,

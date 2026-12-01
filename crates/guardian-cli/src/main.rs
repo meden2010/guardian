@@ -531,11 +531,15 @@ pub async fn execute_challenger_with_token(params: ReviewExecutionParams) -> Res
     let updated = gh
         .update_summary_challenger(&pr_ref, &notes, &config.language)
         .await?;
+    let replies_posted = gh
+        .post_challenger_replies(&pr_ref, &notes, &config.language)
+        .await;
     tracing::info!(
         pr = %pr_spec,
         external_comments = external_comments.len(),
         challenger_notes = notes.len(),
         summary_updated = updated,
+        replies_posted,
         "Completed webhook Challenger validation"
     );
     Ok(())
@@ -1027,6 +1031,11 @@ pub async fn execute_review_with_token(
                 inline_posted,
                 fallback_posted,
             } => {
+                if !challenger_notes.is_empty() {
+                    let _ = gh
+                        .post_challenger_replies(&pr_ref, &challenger_notes, &config.language)
+                        .await;
+                }
                 let total_posted = inline_posted + fallback_posted;
                 if let Some(cid) = check_run_id {
                     let (conclusion, title) = if total_posted == 0 {

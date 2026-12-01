@@ -497,6 +497,54 @@ pub fn format_processing_summary(language: &str, svg_url: Option<&str>) -> Strin
 
 const CHALLENGER_START_MARKER: &str = "<!-- guardian:challenger:start -->";
 const CHALLENGER_END_MARKER: &str = "<!-- guardian:challenger:end -->";
+pub const CHALLENGER_REPLY_MARKER: &str = "<!-- guardian:challenger-reply:v1 -->";
+
+/// Formats a direct threaded reply for an external bot's inline PR review comment.
+pub fn format_challenger_reply(note: &ChallengerNote, language: &str) -> String {
+    let is_es = is_spanish(language);
+    let body = match note.verdict {
+        ChallengerVerdict::Valid => {
+            if is_es {
+                format!(
+                    "✅ **Validado por Guardian** (`{}`)\n\nEl hallazgo y el enfoque propuesto son consistentes con el diff.",
+                    note.reviewer
+                )
+            } else {
+                format!(
+                    "✅ **Validated by Guardian** (`{}`)\n\nThe finding and proposed approach are consistent with the diff.",
+                    note.reviewer
+                )
+            }
+        }
+        ChallengerVerdict::FlawedFix => {
+            if is_es {
+                format!(
+                    "⚠️ **Riesgo detectado por Guardian en la sugerencia de `{}`**\n\n{}",
+                    note.reviewer, note.summary
+                )
+            } else {
+                format!(
+                    "⚠️ **Guardian flagged a risk in `{}`'s suggestion**\n\n{}",
+                    note.reviewer, note.summary
+                )
+            }
+        }
+        ChallengerVerdict::FalsePositive => {
+            if is_es {
+                format!(
+                    "⚠️ **Falso positivo detectado por Guardian** (`{}`)\n\n{}",
+                    note.reviewer, note.summary
+                )
+            } else {
+                format!(
+                    "⚠️ **False positive flagged by Guardian** (`{}`)\n\n{}",
+                    note.reviewer, note.summary
+                )
+            }
+        }
+    };
+    format!("{CHALLENGER_REPLY_MARKER}\n{body}")
+}
 
 pub fn render_challenger_block(notes: &[ChallengerNote], language: &str) -> String {
     if notes.is_empty() {
@@ -1181,6 +1229,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(summary.contains("`Cargo.lock` *(lockfile)*"));
 
         let notes = vec![ChallengerNote {
+            comment_id: Some(101),
             reviewer: "coderabbitai[bot]".to_string(),
             path: "src/lib.rs".to_string(),
             line: Some(12),
@@ -1192,6 +1241,7 @@ diff --git a/src/lib.rs b/src/lib.rs
         assert!(spliced.contains("coderabbitai[bot]"));
 
         let updated_notes = vec![ChallengerNote {
+            comment_id: Some(102),
             reviewer: "copilot[bot]".to_string(),
             path: "src/main.rs".to_string(),
             line: Some(4),

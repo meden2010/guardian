@@ -730,6 +730,9 @@ impl GitHubClient {
             .filter(|c| {
                 !c.body.contains("<!-- guardian:fp=")
                     && !c.body.contains("<!-- guardian:summary:")
+                    && !c
+                        .body
+                        .contains(guardian_core::filter::CHALLENGER_REPLY_MARKER)
                     && c.user.as_ref().is_some_and(|u| {
                         u.kind == "Bot" || u.login.to_ascii_lowercase().ends_with("[bot]")
                     })
@@ -980,6 +983,102 @@ impl GitHubClient {
             );
         }
         Ok(true)
+    }
+
+    /// Posts direct threaded replies under each external bot's inline PR review comment,
+    /// skipping any thread where Guardian already replied (`CHALLENGER_REPLY_MARKER`).
+    pub async fn post_challenger_replies(
+        &self,
+        pr: &PrRef,
+        notes: &[ChallengerNote],
+        language: &str,
+    ) -> usize {
+        if notes.is_empty() {
+            return 0;
+        }
+
+        #[derive(Deserialize)]
+        struct ReplyCheckItem {
+            #[serde(default)]
+            in_reply_to_id: Option<u64>,
+            #[serde(default)]
+            body: String,
+        }
+
+        let mut already_replied: HashSet<u64> = HashSet::new();
+        let list_url = format!(
+            "{}/repos/{}/{}/pulls/{}/comments?per_page=100",
+            self.api_base, pr.owner, pr.repo, pr.number
+        );
+        if let Ok(resp) = self
+            .http
+            .get(&list_url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                let existing: Vec<ReplyCheckItem> = resp.json().await.unwrap_or_default();
+                for item in existing {
+                    if let Some(parent_id) = item.in_reply_to_id {
+                        if item
+                            .body
+                            .contains(guardian_core::filter::CHALLENGER_REPLY_MARKER)
+                        {
+                            already_replied.insert(parent_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut posted = 0usize;
+        for note in notes.iter().take(8) {
+            let Some(comment_id) = note.comment_id else {
+                continue;
+            };
+            if already_replied.contains(&comment_id) {
+                continue;
+            }
+            let reply_body = guardian_core::filter::format_challenger_reply(note, language);
+            let reply_url = format!(
+                "{}/repos/{}/{}/pulls/{}/comments/{}/replies",
+                self.api_base, pr.owner, pr.repo, pr.number, comment_id
+            );
+            match self
+                .http
+                .post(&reply_url)
+                .header(USER_AGENT, "guardian-pr-reviewer")
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .json(&CommentBody { body: &reply_body })
+                .send()
+                .await
+            {
+                Ok(r) if r.status().is_success() => {
+                    already_replied.insert(comment_id);
+                    posted += 1;
+                }
+                Ok(r) => {
+                    tracing::warn!(
+                        comment_id,
+                        status = %r.status(),
+                        "Failed posting Challenger threaded reply"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        comment_id,
+                        error = %err,
+                        "Error posting Challenger threaded reply"
+                    );
+                }
+            }
+        }
+
+        posted
     }
 }
 
