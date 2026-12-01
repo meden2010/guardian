@@ -1,26 +1,44 @@
-# 🛡️ Guardian
+<p align="center">
+  <img src="assets/guardian-icon.png" alt="Icono de Guardian" width="112" />
+</p>
 
-> **Revisor de PRs open source en Rust, *zero-infra* y BYOK** — enfocado estrictamente en bugs lógicos y *edge cases* en tiempo de ejecución respaldados por un escenario de fallo concreto.
+<h1 align="center">Guardian</h1>
 
-[Read in English (README.md)](README.md) · [Arquitectura y Módulos](docs/ARCHITECTURE.md) · [Privacidad y Datos](PRIVACY.md) · [Modelo de Seguridad](SECURITY.md) · [Contribuir](CONTRIBUTING.md)
+<p align="center">
+  <strong>Revisor de PRs open source en Rust, *zero-infra* y BYOK</strong> — orquestación Elephant–Goldfish, contexto AST con Tree-sitter, Challenger contra otros bots y embudo determinista de 7 etapas.
+</p>
+
+<p align="center">
+  <a href="README.md">Read in English</a> ·
+  <a href="docs/ARCHITECTURE.md">Arquitectura y Módulos</a> ·
+  <a href="PRIVACY.md">Privacidad y Datos</a> ·
+  <a href="SECURITY.md">Modelo de Seguridad</a> ·
+  <a href="CONTRIBUTING.md">Contribuir</a>
+</p>
 
 <p align="center">
   <img src="assets/guardian-processing.svg" alt="Caballero de Guardian partiendo bugs entrantes" width="336" height="120" />
 </p>
 
-## ¿Por qué Guardian?
+## ¿Por qué Guardian (`v1.3.5`)?
 
-La mayoría de revisores con IA inundan los Pull Requests con reglas de estilo, líneas inventadas y comentarios repetidos en cada commit. Guardian está construido alrededor de un **embudo determinista de 7 etapas** en Rust:
+La mayoría de revisores con IA inundan los Pull Requests con reglas de estilo, líneas inventadas y comentarios repetidos en cada commit. Guardian combina la arquitectura **Elephant–Goldfish** con un **embudo determinista de 7 etapas** en Rust:
 
 1. **Anclaje al diff:** descarta rutas o líneas alucinadas por el LLM.
 2. **Solo código del PR:** ignora quejas sobre código legado intacto.
-3. **Filtro de categoría y severidad:** solo `bug` y `edge_case`.
+3. **Filtro de categoría y severidad:** enfocado en bugs reales (`bug`, `edge_case`, `security`, `concurrency`, `resource_leak`, `breaking_change`, etc.).
 4. **Escenario concreto obligatorio:** sin explicaciones vagas ("podría fallar").
-5. **Agrupación intra-PR:** colapsa patrones repetidos en un solo comentario.
-6. **Deduplicación `SHA-256` + GraphQL `isResolved`:** nunca vuelve a abrir hilos ya resueltos ni repite hallazgos aunque cambien los números de línea.
+5. **Agrupación intra-PR y deduplicación `(path, line)`:** colapsa patrones repetidos entre subagentes.
+6. **Deduplicación `SHA-256` + GraphQL `isResolved` + validación de sintaxis:** nunca reabre hilos resueltos y bloquea sugerencias con sintaxis cruzada inválida (ej. `? :` en Go/Python/Rust).
 7. **`guardian-ignore` y tope máximo de comentarios** por PR.
 
-Además extrae **contexto AST intra-archivo con Tree-sitter** (Rust, TypeScript/TSX/JS, Python y PHP) para respetar validaciones previas dentro de la misma función sin hacer `actions/checkout`.
+## Capacidades principales
+
+- **Elephant–Goldfish:** Diffs pequeños (`<= 4,500` chars) corren en **1 solo lote**; PRs grandes se dividen por lenguaje y hunks (tope `5` lotes) con 2 subagentes (Lógica/Edge Cases y Seguridad/Concurrencia/Contratos).
+- **Challenger Reactivo:** Valida comentarios de otros bots (`CodeRabbit`, `Copilot`, `Qodo`, etc.) tanto en la revisión inicial como por webhook (`debounce` de `10s`), actualizando el resumen **y** respondiendo directo en cada hilo (`✅ Validado`, `⚠️ Falso positivo`, `⚠️ Riesgo en sugerencia`).
+- **AST Tree-sitter + Colisiones entre PRs:** Soporta **Rust, TypeScript/JS, Python, PHP, Go y SQL** con resolución *cross-file* y aviso de colisiones contra otros PRs abiertos.
+- **Fix Advisor Auto + Tokens reales:** Recomienda 3 modelos por hallazgo con costo estimado (`≈`) y reporta los tokens reales consumidos y duración de Guardian.
+- **Aprendizaje curado (`guardian learn`):** Extrae señales por repositorio hacia `.guardian/skills/learned.md` (siempre leído desde `base_sha`).
 
 ## Inicio rápido en 5 minutos
 
@@ -69,7 +87,7 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: meden2010/guardian@v1.0.0
+      - uses: meden2010/guardian@v1
         with:
           model: gpt-4o-mini
           api_key: ${{ secrets.GUARDIAN_LLM_API_KEY }}

@@ -1,36 +1,57 @@
-# 🛡️ Guardian
+<p align="center">
+  <img src="assets/guardian-icon.png" alt="Guardian icon" width="112" />
+</p>
 
-> **Low-noise, zero-infra, BYOK open-source PR code reviewer in Rust** — strictly focused on logical bugs and runtime edge cases backed by a concrete failure scenario.
+<h1 align="center">Guardian</h1>
 
-[Leer en Español (README.es.md)](README.es.md) · [Architecture & Modules (ES)](docs/ARCHITECTURE.md) · [Privacy & Data Handling](PRIVACY.md) · [Security Model](SECURITY.md) · [Contributing](CONTRIBUTING.md)
+<p align="center">
+  <strong>Low-noise, zero-infra, BYOK open-source PR reviewer in Rust</strong> — Elephant–Goldfish orchestration, Tree-sitter AST context, Challenger validation against other bots, and a deterministic 7-stage noise funnel.
+</p>
+
+<p align="center">
+  <a href="README.es.md">Leer en Español</a> ·
+  <a href="docs/ARCHITECTURE.md">Architecture & Modules (ES)</a> ·
+  <a href="PRIVACY.md">Privacy & Data Handling</a> ·
+  <a href="SECURITY.md">Security Model</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 <p align="center">
   <img src="assets/guardian-processing.svg" alt="Guardian knight slicing incoming bugs" width="336" height="120" />
 </p>
 
-## Why Guardian?
+## Why Guardian (`v1.3.5`)?
 
-Most AI PR reviewers flood pull requests with style nitpicks, hallucinated line numbers, and repeated comments on every push. Guardian is built around a **deterministic 7-stage noise funnel** in Rust:
+Most AI PR reviewers flood pull requests with style nitpicks, hallucinated line numbers, and repeated comments on every push. Guardian combines **Elephant–Goldfish orchestration** with a **deterministic 7-stage noise funnel** in Rust:
 
 ```text
-PR Diff + Tree-sitter AST Context (Rust / TS / Python / PHP)
+PR Diff + Tree-sitter AST Context (Rust / TS / Python / PHP / Go / SQL) + Open PR Collisions
    │
    ▼
-Secret Redaction ([REDACTED:...]) ──▶ Your LLM Endpoint (BYOK: OpenAI / Ollama / vLLM)
-   │
+Secret Redaction ([REDACTED:...]) ──▶ Elephant–Goldfish (1 batch <= 4.5k chars, or language/hunk batches)
+   │                                   ├─ Subagent 1: Logic, Edge Cases & Performance
+   │                                   └─ Subagent 2: Security, Concurrency & Contracts
    ▼
-7-Stage Deterministic Funnel:
+7-Stage Deterministic Funnel + Fix Advisor Auto:
   1. Diff anchor check (drops hallucinated paths/lines)
   2. Introduced-by-PR check (drops legacy code complaints)
-  3. Category & severity gate (bug / edge_case only)
+  3. Category & severity gate (bug, edge_case, security, concurrency, resource_leak, ...)
   4. Concrete failure scenario required (no vague warnings)
-  5. Intra-PR pattern grouping (collapses duplicates)
-  6. SHA-256 + GraphQL isResolved deduplication (never re-opens resolved threads)
+  5. Intra-PR pattern grouping & cross-subagent `(path, line)` deduplication
+  6. SHA-256 + GraphQL isResolved deduplication + cross-language suggestion syntax check
   7. Inline `guardian-ignore` & comment cap
    │
    ▼
-Atomic PR Review + Native 1-Click ```suggestion``` + Check Run ("Guardian Review")
+Atomic PR Review + 1-Click ```suggestion``` + Reactive Challenger (summary & thread replies) + Token Metrics
 ```
+
+## Key Capabilities
+
+- **Elephant–Goldfish Orchestration:** Small diffs (`<= 4,500` chars) run in a single batch to minimize latency and VRAM swaps; larger PRs are partitioned by language and hunks (capped at 5 batches).
+- **Reactive Challenger:** Validates comments from external bots (`CodeRabbit`, `Copilot`, `Qodo`, etc.) both during the PR run and reactively via webhook (`10s` debounce), updating the summary and replying directly in each bot thread (`✅ Validado`, `⚠️ Falso positivo`, `⚠️ Riesgo en sugerencia`).
+- **Fix Advisor Auto:** Recommends 3 AI models per finding based on complexity/category with estimated tokens, cost, and a copyable fix prompt.
+- **Curated Repo Learning (`guardian learn`):** Extracts resolved/external signals per repository into `.guardian/skills/learned.md` (always read from `base_sha`).
+- **Self-Hosted GitHub App (`guardian serve`) or GitHub Action (`meden2010/guardian@v1`):** Run locally with Ollama (`qwen2.5-coder:7b` / `gemma4:e4b`) or any OpenAI-compatible endpoint.
 
 ## 5-Minute Quickstart
 
@@ -79,7 +100,7 @@ jobs:
   review:
     runs-on: ubuntu-latest
     steps:
-      - uses: meden2010/guardian@v1.0.0
+      - uses: meden2010/guardian@v1
         with:
           model: gpt-4o-mini
           api_key: ${{ secrets.GUARDIAN_LLM_API_KEY }}
@@ -98,7 +119,9 @@ jobs:
 ## CLI Commands
 
 ```bash
-guardian review --diff-file changes.diff --model gpt-4o-mini --dry-run
+guardian review --staged --base-url http://127.0.0.1:11434/v1 --model qwen2.5-coder:7b --allow-insecure-http
+guardian serve
+guardian learn --pr owner/repo#123 --out .guardian/skills/learned.md
 guardian validate .guardian.yml
 guardian doctor --base-url https://api.openai.com/v1 --model gpt-4o-mini --check-network
 guardian eval --offline
@@ -106,8 +129,9 @@ guardian eval --offline
 
 ## Architecture
 
-- [`guardian-core`](crates/guardian-core): Pure Rust library (diff parsing, secret redaction, Tree-sitter AST context for Rust/TS/Python/PHP, prompt builder, 7-stage filter, config validator, SHA-256 fingerprinting).
-- [`guardian-cli`](crates/guardian-cli): Single static CLI binary + GitHub Composite Action (`action.yml` with SHA-256 binary verification).
+- [`guardian-core`](crates/guardian-core): Pure Rust library (diff parsing, secret redaction, Tree-sitter AST context for Rust/TS/Python/PHP/Go/SQL, prompt builder, 7-stage filter, Fix Advisor, config validator, SHA-256 fingerprinting).
+- [`guardian-cli`](crates/guardian-cli): Single static CLI binary, webhook server (`guardian serve`), Elephant–Goldfish orchestrator, Challenger, `learn`, and GitHub Composite Action (`action.yml`).
+- Full walkthrough (ES): [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## License
 
