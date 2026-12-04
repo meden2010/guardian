@@ -329,6 +329,8 @@ pub enum SkipFileReason {
     Binary,
     Lockfile,
     Generated,
+    Documentation,
+    Fixture,
     SensitivePath,
     ConfiguredIgnore,
     OverMaxFiles,

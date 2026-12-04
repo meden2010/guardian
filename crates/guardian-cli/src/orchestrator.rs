@@ -127,7 +127,8 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
         }
     }
 
-    // 2. Group units by language bucket to keep prompts focused.
+    // 2. Group units by language bucket to keep prompts focused, prioritizing production files
+    // ahead of test files so core logic stays in clean, focused batches.
     let mut by_lang: BTreeMap<&'static str, Vec<FileDiff>> = BTreeMap::new();
     for u in units {
         let lang_key = SupportedLanguage::from_path(&u.path)
@@ -137,7 +138,8 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
     }
 
     let mut batches: Vec<Vec<FileDiff>> = Vec::new();
-    for (_lang, lang_units) in by_lang {
+    for (_lang, mut lang_units) in by_lang {
+        lang_units.sort_by_key(|u| usize::from(is_test_path(&u.path)));
         let mut cur_batch: Vec<FileDiff> = Vec::new();
         let mut cur_chars = 0usize;
         for u in lang_units {
@@ -154,14 +156,43 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
         }
     }
 
-    // 3. Enforce hard cap of MAX_GOLDFISH_BATCHES by merging tail batches round-robin.
-    while batches.len() > MAX_GOLDFISH_BATCHES {
-        let tail = batches.pop().unwrap_or_default();
-        let target_idx = batches.len().saturating_sub(1);
-        batches[target_idx].extend(tail);
+    // 3. Enforce hard cap of MAX_GOLDFISH_BATCHES using greedy balanced bin-packing
+    // so excess units are distributed across the smallest batches instead of piling into the last one.
+    if batches.len() > MAX_GOLDFISH_BATCHES {
+        let mut batch_sizes: Vec<usize> = batches
+            .iter()
+            .map(|b| render_files_for_prompt(b).len())
+            .collect();
+        while batches.len() > MAX_GOLDFISH_BATCHES {
+            let tail = batches.pop().unwrap_or_default();
+            let tail_size = batch_sizes.pop().unwrap_or(0);
+            let target_idx = batch_sizes
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, sz)| *sz)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            batches[target_idx].extend(tail);
+            batch_sizes[target_idx] += tail_size;
+        }
     }
 
     batches
+}
+
+fn is_test_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/__tests__/")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.rs")
+        || file_name.starts_with("test_")
 }
 
 /// Runs either a single-pass review (`config.deep == false`) or Elephant–Goldfish subagents.
@@ -191,9 +222,9 @@ pub async fn run_orchestrated_review(
             output: stats.output,
             usage: stats.usage,
             subagents_run: 1,
-            llm_calls: 1,
+            llm_calls: stats.calls,
             batches_run: 1,
-            partial_warnings: Vec::new(),
+            partial_warnings: stats.warnings,
         });
     }
 
@@ -260,7 +291,8 @@ pub async fn run_orchestrated_review(
                 .map(Some)
         };
 
-        let (logic_res, sec_res) = if input.secondary_client.is_some() {
+        let run_sequentially = input.secondary_client.is_some() || client.is_local_endpoint();
+        let (logic_res, sec_res) = if run_sequentially {
             let l = logic_fut.await;
             let s = sec_fut.await;
             (l, s)
@@ -271,9 +303,14 @@ pub async fn run_orchestrated_review(
         match logic_res {
             Ok(Some(stats)) => {
                 subagents_run += 1;
-                llm_calls += 1;
+                llm_calls += stats.calls;
                 total_usage.prompt_tokens += stats.usage.prompt_tokens;
                 total_usage.completion_tokens += stats.usage.completion_tokens;
+                for w in stats.warnings {
+                    if !partial_warnings.contains(&w) {
+                        partial_warnings.push(w);
+                    }
+                }
                 combined_findings.extend(stats.output.findings);
             }
             Ok(None) => {}
@@ -289,9 +326,14 @@ pub async fn run_orchestrated_review(
         match sec_res {
             Ok(Some(stats)) => {
                 subagents_run += 1;
-                llm_calls += 1;
+                llm_calls += stats.calls;
                 total_usage.prompt_tokens += stats.usage.prompt_tokens;
                 total_usage.completion_tokens += stats.usage.completion_tokens;
+                for w in stats.warnings {
+                    if !partial_warnings.contains(&w) {
+                        partial_warnings.push(w);
+                    }
+                }
                 combined_findings.extend(stats.output.findings);
             }
             Ok(None) => {}
@@ -527,5 +569,51 @@ diff --git a/src/b.ts b/src/b.ts
         let large_batches = partition_into_goldfish_batches(&large_parsed);
         assert!(large_batches.len() >= 2);
         assert!(large_batches.len() <= MAX_GOLDFISH_BATCHES);
+    }
+
+    #[test]
+    fn balances_excess_batches_evenly_and_prioritizes_production_files() {
+        let mut raw_diff = String::new();
+        // Add 10 sizable TS files (half tests, half src) so > MAX_GOLDFISH_BATCHES are created
+        // and require balanced merging.
+        let body = "export const line = 'value_padding_1234567890';\n".repeat(120);
+        let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+
+        for i in 0..5 {
+            raw_diff.push_str(&format!(
+                "diff --git a/tests/unit/case_{i}.test.ts b/tests/unit/case_{i}.test.ts\n\
+                 --- a/tests/unit/case_{i}.test.ts\n\
+                 +++ b/tests/unit/case_{i}.test.ts\n\
+                 @@ -1 +1,120 @@\n{added}"
+            ));
+        }
+        for i in 0..5 {
+            raw_diff.push_str(&format!(
+                "diff --git a/src/mod_{i}.ts b/src/mod_{i}.ts\n\
+                 --- a/src/mod_{i}.ts\n\
+                 +++ b/src/mod_{i}.ts\n\
+                 @@ -1 +1,120 @@\n{added}"
+            ));
+        }
+
+        let parsed = parse_unified_diff(&raw_diff, &ReviewConfig::default());
+        assert_eq!(parsed.files.len(), 10);
+
+        let batches = partition_into_goldfish_batches(&parsed);
+        assert_eq!(batches.len(), MAX_GOLDFISH_BATCHES);
+
+        // Production files should appear first in batch 0.
+        assert!(batches[0][0].path.starts_with("src/"));
+
+        // Every batch should have exactly 2 files (10 evenly distributed across 5 batches),
+        // rather than piling 6 files into batches[4].
+        for batch in &batches {
+            assert_eq!(
+                batch.len(),
+                2,
+                "expected balanced batches, got {:?}",
+                batches.iter().map(|b| b.len()).collect::<Vec<_>>()
+            );
+        }
     }
 }

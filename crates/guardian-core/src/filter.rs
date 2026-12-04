@@ -24,6 +24,7 @@ pub struct SummaryReport<'a> {
     pub fallback_findings: &'a [ValidatedFinding],
     pub pr_collisions: &'a [PrCollision],
     pub challenger_notes: &'a [ChallengerNote],
+    pub partial_warnings: &'a [String],
     pub deduplicated_count: usize,
     pub resolved_threads_count: usize,
     pub model_name: &'a str,
@@ -881,6 +882,29 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
 
     let challenger_block = render_challenger_block(report.challenger_notes, report.language);
 
+    let partial_warnings_block = if !report.partial_warnings.is_empty() {
+        let heading = if is_es {
+            "⚠️ **Advertencias de ejecución parcial:**"
+        } else {
+            "⚠️ **Partial execution warnings:**"
+        };
+        let mut buf = format!(">\n> {heading}\n");
+        for w in report.partial_warnings.iter().take(5) {
+            buf.push_str(&format!("> - {w}\n"));
+        }
+        if report.partial_warnings.len() > 5 {
+            let extra = report.partial_warnings.len() - 5;
+            if is_es {
+                buf.push_str(&format!("> - *...y {extra} advertencia(s) más*\n"));
+            } else {
+                buf.push_str(&format!("> - *...and {extra} more warning(s)*\n"));
+            }
+        }
+        buf
+    } else {
+        String::new()
+    };
+
     let usage_rows = if let Some(u) = report.review_usage {
         let (tok_lbl, dur_lbl) = if is_es {
             ("Tokens de revisión (Guardian)", "Duración")
@@ -909,6 +933,7 @@ pub fn format_enriched_pr_summary(report: &SummaryReport<'_>) -> String {
          > {headline}\n\
          {impact_block}\
          {collision_block}\
+         {partial_warnings_block}\
          {challenger_block}\
          {severity_block}\
          >\n\
@@ -1003,6 +1028,10 @@ fn format_skip_file_reason(reason: SkipFileReason, is_es: bool) -> &'static str 
         (SkipFileReason::Lockfile, false) => "lockfile",
         (SkipFileReason::Generated, true) => "código generado",
         (SkipFileReason::Generated, false) => "generated code",
+        (SkipFileReason::Documentation, true) => "documentación / markdown",
+        (SkipFileReason::Documentation, false) => "documentation / markdown",
+        (SkipFileReason::Fixture, true) => "fixture de pruebas",
+        (SkipFileReason::Fixture, false) => "test fixture",
         (SkipFileReason::SensitivePath, true) => "ruta sensible protegida",
         (SkipFileReason::SensitivePath, false) => "protected sensitive path",
         (SkipFileReason::ConfiguredIgnore, true) => "excluido por ignore_paths",
@@ -1207,6 +1236,7 @@ diff --git a/src/lib.rs b/src/lib.rs
             fallback_findings: &[],
             pr_collisions: &collisions,
             challenger_notes: &[],
+            partial_warnings: &[],
             deduplicated_count: 2,
             resolved_threads_count: 1,
             model_name: "qwen2.5-coder:7b",
@@ -1255,5 +1285,49 @@ diff --git a/src/lib.rs b/src/lib.rs
         let respliced = splice_challenger_block(&spliced, &updated_notes, "es");
         assert!(!respliced.contains("coderabbitai[bot]"));
         assert!(respliced.contains("copilot[bot]"));
+    }
+
+    #[test]
+    fn renders_partial_warnings_and_new_skip_reasons() {
+        let reviewed = vec!["src/app.ts".to_string()];
+        let skipped = vec![
+            ("AGENTS.md".to_string(), SkipFileReason::Documentation),
+            (
+                "tests/fixtures/sample.json".to_string(),
+                SkipFileReason::Fixture,
+            ),
+        ];
+        let warnings = vec![
+            "logic_resilience subagent failed: timeout".to_string(),
+            "Possible context-window truncation detected".to_string(),
+        ];
+        let status = ReviewStatus::ReviewedPartial {
+            reason: "2 partial execution warning(s) occurred during analysis".to_string(),
+        };
+
+        let summary = format_enriched_pr_summary(&SummaryReport {
+            status: &status,
+            reviewed_files: &reviewed,
+            skipped_files: &skipped,
+            inline_findings: &[],
+            fallback_findings: &[],
+            pr_collisions: &[],
+            challenger_notes: &[],
+            partial_warnings: &warnings,
+            deduplicated_count: 0,
+            resolved_threads_count: 0,
+            model_name: "qwen2.5-coder:7b",
+            language: "en",
+            fix_advisor: None,
+            review_usage: None,
+        });
+
+        assert!(summary.contains("> [!WARNING]"));
+        assert!(summary.contains("Partially reviewed"));
+        assert!(summary.contains("⚠️ **Partial execution warnings:**"));
+        assert!(summary.contains("logic_resilience subagent failed: timeout"));
+        assert!(summary.contains("Possible context-window truncation detected"));
+        assert!(summary.contains("`AGENTS.md` *(documentation / markdown)*"));
+        assert!(summary.contains("`tests/fixtures/sample.json` *(test fixture)*"));
     }
 }

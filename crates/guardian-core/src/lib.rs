@@ -197,6 +197,7 @@ pub fn finalize_review(
         fallback_findings: &filtered.summary_fallback_findings,
         pr_collisions: &[],
         challenger_notes: &[],
+        partial_warnings: &[],
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: 0,
         model_name,

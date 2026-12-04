@@ -802,6 +802,7 @@ pub async fn execute_review_with_token(
                                 fallback_findings: &[],
                                 pr_collisions: &[],
                                 challenger_notes: &[],
+                                partial_warnings: &[],
                                 deduplicated_count: 0,
                                 resolved_threads_count: resolved_threads,
                                 model_name: &model_label,
@@ -842,15 +843,29 @@ pub async fn execute_review_with_token(
         ),
     };
 
-    let llm_result: Result<(LlmReviewOutput, TokenUsage, usize, Vec<ChallengerNote>)> = async {
+    struct ReviewRunOutput {
+        output: LlmReviewOutput,
+        usage: TokenUsage,
+        llm_calls: usize,
+        challenger_notes: Vec<ChallengerNote>,
+        partial_warnings: Vec<String>,
+    }
+
+    let llm_result: Result<ReviewRunOutput> = async {
         if let Some(replay_dir) = &replay {
             let replay_file = replay_dir.join("llm_response.json");
             let raw = fs::read_to_string(&replay_file).with_context(|| {
                 format!("failed reading replay file `{}`", replay_file.display())
             })?;
-            let out: LlmReviewOutput =
+            let output: LlmReviewOutput =
                 serde_json::from_str(&raw).context("invalid JSON in replay file")?;
-            Ok((out, TokenUsage::default(), 0, Vec::new()))
+            Ok(ReviewRunOutput {
+                output,
+                usage: TokenUsage::default(),
+                llm_calls: 0,
+                challenger_notes: Vec::new(),
+                partial_warnings: Vec::new(),
+            })
         } else {
             let api_key = std::env::var(&api_key_env)
                 .ok()
@@ -922,12 +937,24 @@ pub async fn execute_review_with_token(
                 let pretty = serde_json::to_string_pretty(&orch_out.output)?;
                 fs::write(rec_dir.join("llm_response.json"), pretty)?;
             }
-            Ok((orch_out.output, total_usage, total_calls, challenger_notes))
+            Ok(ReviewRunOutput {
+                output: orch_out.output,
+                usage: total_usage,
+                llm_calls: total_calls,
+                challenger_notes,
+                partial_warnings: orch_out.partial_warnings,
+            })
         }
     }
     .await;
 
-    let (llm_output, usage, llm_calls, challenger_notes) = match llm_result {
+    let ReviewRunOutput {
+        output: llm_output,
+        usage,
+        llm_calls,
+        challenger_notes,
+        partial_warnings,
+    } = match llm_result {
         Ok(pair) => pair,
         Err(err) => {
             if !dry_run {
@@ -951,13 +978,27 @@ pub async fn execute_review_with_token(
         }
     };
 
-    let (filtered, _default_summary_md) = finalize_review(
+    let (mut filtered, _default_summary_md) = finalize_review(
         llm_output,
         &parsed_diff,
         &config,
         &existing_fps,
         &model_label,
     );
+    if !partial_warnings.is_empty() && matches!(filtered.status, ReviewStatus::ReviewedClean) {
+        let reason = if config.language.to_ascii_lowercase().starts_with("es") {
+            format!(
+                "{} subagente(s)/advertencia(s) parciales durante el análisis",
+                partial_warnings.len()
+            )
+        } else {
+            format!(
+                "{} partial execution warning(s) occurred during analysis",
+                partial_warnings.len()
+            )
+        };
+        filtered.status = ReviewStatus::ReviewedPartial { reason };
+    }
     let elapsed = started.elapsed();
     let review_usage = if llm_calls > 0 {
         Some(ReviewUsageMetrics {
@@ -979,6 +1020,7 @@ pub async fn execute_review_with_token(
         fallback_findings: &filtered.summary_fallback_findings,
         pr_collisions: &pr_collisions,
         challenger_notes: &challenger_notes,
+        partial_warnings: &partial_warnings,
         deduplicated_count: filtered.trace.dropped_duplicate_existing,
         resolved_threads_count: resolved_threads,
         model_name: &model_label,
@@ -1019,6 +1061,7 @@ pub async fn execute_review_with_token(
                     fallback_findings: &filtered.summary_fallback_findings,
                     pr_collisions: &pr_collisions,
                     challenger_notes: &challenger_notes,
+                    partial_warnings: &partial_warnings,
                     deduplicated_count: filtered.trace.dropped_duplicate_existing,
                     resolved_threads_count: resolved_threads,
                     model_name: &model_label,
@@ -1041,10 +1084,12 @@ pub async fn execute_review_with_token(
                 }
                 let total_posted = inline_posted + fallback_posted;
                 if let Some(cid) = check_run_id {
-                    let (conclusion, title) = if total_posted == 0 {
-                        ("success", "No new high-confidence findings")
-                    } else {
+                    let (conclusion, title) = if total_posted > 0 {
                         ("failure", "High-confidence findings reported")
+                    } else if !partial_warnings.is_empty() {
+                        ("neutral", "Review completed with partial warnings")
+                    } else {
+                        ("success", "No new high-confidence findings")
                     };
                     gh.complete_check_run(&pr_ref, cid, conclusion, title, &summary_md)
                         .await;
