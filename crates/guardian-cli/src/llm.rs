@@ -73,6 +73,8 @@ pub struct TokenUsage {
 pub struct LlmCallStats {
     pub output: LlmReviewOutput,
     pub usage: TokenUsage,
+    pub calls: usize,
+    pub warnings: Vec<String>,
 }
 
 /// Validates `base_url` against exfiltration/cleartext rules:
@@ -95,6 +97,23 @@ pub fn validate_base_url(base_url: &str, allow_insecure_http: bool) -> Result<St
         );
     }
     bail!("ERR_INVALID_BASE_URL: base_url must start with https:// or http://");
+}
+
+/// Detects likely silent context-window truncation (for example, Ollama's default `num_ctx=2048`
+/// dropping the tail of a large diff without returning an error).
+pub fn detect_context_truncation(
+    estimated_prompt_tokens: u64,
+    reported_prompt_tokens: u64,
+) -> Option<String> {
+    if estimated_prompt_tokens >= 1_000
+        && reported_prompt_tokens > 0
+        && reported_prompt_tokens.saturating_mul(100) < estimated_prompt_tokens.saturating_mul(65)
+    {
+        return Some(format!(
+            "Possible context-window truncation detected (estimated ~{estimated_prompt_tokens} prompt tokens, provider reported {reported_prompt_tokens}); increase `OLLAMA_CONTEXT_LENGTH` / `num_ctx`"
+        ));
+    }
+    None
 }
 
 impl OpenAiCompatibleClient {
@@ -134,6 +153,36 @@ impl OpenAiCompatibleClient {
             http: self.http.clone(),
             cfg,
         }
+    }
+
+    /// Returns `true` when targeting a local/self-hosted inference server (e.g. Ollama on localhost,
+    /// loopback, or `:11434`) where concurrent requests can contend for GPU VRAM or queue behind
+    /// `OLLAMA_NUM_PARALLEL=1` and trigger timeouts.
+    pub fn is_local_endpoint(&self) -> bool {
+        let url = self.cfg.base_url.to_ascii_lowercase();
+        if url.contains(":11434") {
+            return true;
+        }
+        let Some(rest) = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let host_port = rest.split('/').next().unwrap_or("");
+        let host = if host_port.starts_with('[') {
+            host_port
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('[')
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
+            || host.starts_with("192.168.")
+            || host.starts_with("10.")
+            || host.starts_with("100.")
     }
 
     /// Sends a raw JSON-mode chat request with automatic fallback-model support.
@@ -212,6 +261,8 @@ impl OpenAiCompatibleClient {
         system_prompt: &str,
         user_prompt: &str,
     ) -> Result<LlmCallStats> {
+        let estimated_prompt_tokens =
+            ((system_prompt.chars().count() + user_prompt.chars().count()) as u64) / 4;
         let (first_text, mut usage) = self
             .send_chat(
                 model_name,
@@ -228,8 +279,25 @@ impl OpenAiCompatibleClient {
             )
             .await?;
 
+        let mut warnings = Vec::new();
+        if let Some(trunc_warn) =
+            detect_context_truncation(estimated_prompt_tokens, usage.prompt_tokens)
+        {
+            tracing::warn!(
+                estimated_prompt_tokens,
+                reported_prompt_tokens = usage.prompt_tokens,
+                "{trunc_warn}"
+            );
+            warnings.push(trunc_warn);
+        }
+
         match parse_llm_output(&first_text) {
-            Ok(output) => Ok(LlmCallStats { output, usage }),
+            Ok(output) => Ok(LlmCallStats {
+                output,
+                usage,
+                calls: 1,
+                warnings,
+            }),
             Err(first_err) => {
                 tracing::warn!(error = %first_err, "Malformed JSON from LLM; retrying once for repair");
                 let repair_prompt = format!(
@@ -262,7 +330,12 @@ impl OpenAiCompatibleClient {
                 usage.completion_tokens += retry_usage.completion_tokens;
                 let output = parse_llm_output(&second_text)
                     .context("ERR_LLM_MALFORMED_JSON: retry also returned invalid JSON")?;
-                Ok(LlmCallStats { output, usage })
+                Ok(LlmCallStats {
+                    output,
+                    usage,
+                    calls: 2,
+                    warnings,
+                })
             }
         }
     }
@@ -385,6 +458,37 @@ mod tests {
             .expect("retry should succeed");
         assert!(stats.output.findings.is_empty());
         assert_eq!(stats.usage.prompt_tokens, 22);
+        assert_eq!(stats.calls, 2);
+    }
+
+    #[test]
+    fn detects_context_truncation_and_local_endpoints() {
+        assert!(detect_context_truncation(5_000, 2_048).is_some());
+        assert!(detect_context_truncation(5_000, 4_500).is_none());
+        assert!(detect_context_truncation(500, 100).is_none());
+        assert!(detect_context_truncation(5_000, 0).is_none());
+
+        let local_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+            base_url: "http://localhost:11434/v1".to_string(),
+            model: "qwen2.5-coder:7b".to_string(),
+            fallback_model: None,
+            api_key: None,
+            allow_insecure_http: false,
+            timeout_secs: 10,
+        })
+        .expect("local client");
+        assert!(local_client.is_local_endpoint());
+
+        let cloud_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+            base_url: "https://api.openai.com/v1".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            fallback_model: None,
+            api_key: None,
+            allow_insecure_http: false,
+            timeout_secs: 10,
+        })
+        .expect("cloud client");
+        assert!(!cloud_client.is_local_endpoint());
     }
 
     #[tokio::test]

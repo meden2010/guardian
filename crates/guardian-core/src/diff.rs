@@ -291,6 +291,14 @@ fn classify_excluded_path(path: &str, ignore_paths: &[String]) -> Option<SkipFil
         return Some(SkipFileReason::Generated);
     }
 
+    if is_documentation_path(file_name) {
+        return Some(SkipFileReason::Documentation);
+    }
+
+    if is_fixture_path(path, file_name) {
+        return Some(SkipFileReason::Fixture);
+    }
+
     if ignore_paths
         .iter()
         .any(|pat| matches_simple_glob(pat, path))
@@ -299,6 +307,21 @@ fn classify_excluded_path(path: &str, ignore_paths: &[String]) -> Option<SkipFil
     }
 
     None
+}
+
+fn is_documentation_path(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.ends_with(".md") || lower.ends_with(".mdx")
+}
+
+fn is_fixture_path(path: &str, file_name: &str) -> bool {
+    let lower_path = path.to_ascii_lowercase();
+    let lower_name = file_name.to_ascii_lowercase();
+    lower_path.starts_with("fixtures/")
+        || lower_path.contains("/fixtures/")
+        || lower_path.starts_with("__fixtures__/")
+        || lower_path.contains("/__fixtures__/")
+        || lower_name.ends_with(".snap")
 }
 
 fn is_sensitive_path(path: &str, file_name: &str) -> bool {
@@ -473,5 +496,58 @@ diff --git a/src/math.rs b/src/math.rs
             parsed.validate_finding("src/math.rs", 12, "invented_hallucinated_call()"),
             DiffMatch::SnippetMismatch
         );
+    }
+
+    #[test]
+    fn skips_markdown_docs_and_test_fixtures_by_default() {
+        let diff = "\
+diff --git a/AGENTS.md b/AGENTS.md
+--- a/AGENTS.md
++++ b/AGENTS.md
+@@ -1 +1,2 @@
+ # Agents
++Rule 1
+diff --git a/.agents/skills/foo/SKILL.md b/.agents/skills/foo/SKILL.md
+--- a/.agents/skills/foo/SKILL.md
++++ b/.agents/skills/foo/SKILL.md
+@@ -1 +1,2 @@
+ # Skill
++Tip
+diff --git a/tests/fixtures/vitest/empty.json b/tests/fixtures/vitest/empty.json
+--- a/tests/fixtures/vitest/empty.json
++++ b/tests/fixtures/vitest/empty.json
+@@ -1 +1 @@
++{\"testResults\": []}
+diff --git a/src/__fixtures__/report.snap b/src/__fixtures__/report.snap
+--- a/src/__fixtures__/report.snap
++++ b/src/__fixtures__/report.snap
+@@ -1 +1 @@
++snapshot
+diff --git a/src/app.ts b/src/app.ts
+--- a/src/app.ts
++++ b/src/app.ts
+@@ -1 +1,2 @@
+ export const x = 1;
++export const y = 2;
+";
+        let parsed = parse_unified_diff(diff, &ReviewConfig::default());
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].path, "src/app.ts");
+        assert_eq!(parsed.skipped_files.len(), 4);
+        assert!(parsed
+            .skipped_files
+            .contains(&("AGENTS.md".to_string(), SkipFileReason::Documentation)));
+        assert!(parsed.skipped_files.contains(&(
+            ".agents/skills/foo/SKILL.md".to_string(),
+            SkipFileReason::Documentation
+        )));
+        assert!(parsed.skipped_files.contains(&(
+            "tests/fixtures/vitest/empty.json".to_string(),
+            SkipFileReason::Fixture
+        )));
+        assert!(parsed.skipped_files.contains(&(
+            "src/__fixtures__/report.snap".to_string(),
+            SkipFileReason::Fixture
+        )));
     }
 }
