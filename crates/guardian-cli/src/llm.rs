@@ -399,7 +399,12 @@ impl OpenAiCompatibleClient {
                 continue;
             }
 
-            bail!("ERR_LLM_HTTP: provider returned HTTP {status}");
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.trim().chars().take(240).collect();
+            if snippet.is_empty() {
+                bail!("ERR_LLM_HTTP: provider returned HTTP {status}");
+            }
+            bail!("ERR_LLM_HTTP: provider returned HTTP {status}: {snippet}");
         }
     }
 }

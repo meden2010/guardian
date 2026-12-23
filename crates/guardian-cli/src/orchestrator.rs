@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
 use guardian_core::ast_context::SupportedLanguage;
-use guardian_core::diff::{render_files_for_prompt, FileDiff, ParsedDiff};
+use guardian_core::diff::{render_files_for_prompt, FileDiff, Hunk, ParsedDiff};
 use guardian_core::prompt::build_focused_review_prompt;
 use guardian_core::skills::select_and_render_skills;
 use guardian_core::types::{
@@ -19,6 +19,8 @@ use guardian_core::types::{
 use crate::llm::{OpenAiCompatibleClient, TokenUsage};
 
 const MAX_BATCH_CHARS: usize = 4_500;
+const MAX_BATCH_HARD_CHARS: usize = 18_000;
+const MAX_BATCH_CONTEXT_CHARS: usize = 6_000;
 const MAX_GOLDFISH_BATCHES: usize = 5;
 
 pub struct OrchestratorInput<'a> {
@@ -97,16 +99,18 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
         return vec![parsed_diff.files.clone()];
     }
 
-    // 1. Split any oversized single file by hunks so 7B models never lose attention.
+    // 1. Split any oversized single file by hunks (and oversized single hunks by lines)
+    // so models never lose attention or overflow context windows.
     let mut units: Vec<FileDiff> = Vec::new();
     for file in &parsed_diff.files {
         let rendered_len = render_files_for_prompt(std::slice::from_ref(file)).len();
-        if rendered_len <= MAX_BATCH_CHARS || file.hunks.len() <= 1 {
+        if rendered_len <= MAX_BATCH_CHARS {
             units.push(file.clone());
         } else {
+            let split_hunks = split_oversized_hunks(&file.hunks, MAX_BATCH_CHARS * 2);
             let mut cur_hunks = Vec::new();
             let mut cur_chars = 0usize;
-            for hunk in &file.hunks {
+            for hunk in split_hunks {
                 let hunk_chars: usize = hunk.lines.iter().map(|l| l.content.len() + 12).sum();
                 if !cur_hunks.is_empty() && cur_chars + hunk_chars > MAX_BATCH_CHARS {
                     units.push(FileDiff {
@@ -116,7 +120,7 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
                     cur_chars = 0;
                 }
                 cur_chars += hunk_chars;
-                cur_hunks.push(hunk.clone());
+                cur_hunks.push(hunk);
             }
             if !cur_hunks.is_empty() {
                 units.push(FileDiff {
@@ -156,28 +160,72 @@ pub fn partition_into_goldfish_batches(parsed_diff: &ParsedDiff) -> Vec<Vec<File
         }
     }
 
-    // 3. Enforce hard cap of MAX_GOLDFISH_BATCHES using greedy balanced bin-packing
-    // so excess units are distributed across the smallest batches instead of piling into the last one.
+    // 3. Merge excess batches up to MAX_GOLDFISH_BATCHES only while the target batch
+    // stays within MAX_BATCH_HARD_CHARS, preventing mega-batches from overflowing LLM context.
     if batches.len() > MAX_GOLDFISH_BATCHES {
         let mut batch_sizes: Vec<usize> = batches
             .iter()
             .map(|b| render_files_for_prompt(b).len())
             .collect();
         while batches.len() > MAX_GOLDFISH_BATCHES {
-            let tail = batches.pop().unwrap_or_default();
-            let tail_size = batch_sizes.pop().unwrap_or(0);
-            let target_idx = batch_sizes
+            let tail_size = *batch_sizes.last().unwrap_or(&0);
+            let Some(target_idx) = batch_sizes[..batches.len() - 1]
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, sz)| *sz)
                 .map(|(i, _)| i)
-                .unwrap_or(0);
+            else {
+                break;
+            };
+            if batch_sizes[target_idx] + tail_size > MAX_BATCH_HARD_CHARS {
+                break;
+            }
+            let tail = batches.pop().unwrap_or_default();
+            batch_sizes.pop();
             batches[target_idx].extend(tail);
             batch_sizes[target_idx] += tail_size;
         }
     }
 
     batches
+}
+
+fn split_oversized_hunks(hunks: &[Hunk], max_chars: usize) -> Vec<Hunk> {
+    let mut out = Vec::new();
+    for hunk in hunks {
+        let total_chars: usize = hunk.lines.iter().map(|l| l.content.len() + 12).sum();
+        if total_chars <= max_chars || hunk.lines.len() <= 1 {
+            out.push(hunk.clone());
+            continue;
+        }
+        let mut chunk_lines = Vec::new();
+        let mut chunk_chars = 0usize;
+        for line in &hunk.lines {
+            let line_chars = line.content.len() + 12;
+            if !chunk_lines.is_empty() && chunk_chars + line_chars > max_chars {
+                let first = chunk_lines.first();
+                out.push(Hunk {
+                    header: hunk.header.clone(),
+                    old_start: first.and_then(|l: &guardian_core::diff::DiffLine| l.old_lineno).unwrap_or(hunk.old_start),
+                    new_start: first.and_then(|l: &guardian_core::diff::DiffLine| l.new_lineno).unwrap_or(hunk.new_start),
+                    lines: std::mem::take(&mut chunk_lines),
+                });
+                chunk_chars = 0;
+            }
+            chunk_chars += line_chars;
+            chunk_lines.push(line.clone());
+        }
+        if !chunk_lines.is_empty() {
+            let first = chunk_lines.first();
+            out.push(Hunk {
+                header: hunk.header.clone(),
+                old_start: first.and_then(|l| l.old_lineno).unwrap_or(hunk.old_start),
+                new_start: first.and_then(|l| l.new_lineno).unwrap_or(hunk.new_start),
+                lines: chunk_lines,
+            });
+        }
+    }
+    out
 }
 
 fn is_test_path(path: &str) -> bool {
@@ -201,30 +249,97 @@ pub async fn run_orchestrated_review(
     input: &OrchestratorInput<'_>,
 ) -> Result<OrchestratorOutput> {
     if !input.config.deep {
-        let paths: Vec<String> = input
-            .parsed_diff
-            .files
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        let skills_ctx =
-            select_and_render_skills(&paths, input.annotated_diff, input.base_repo_skills);
-        let prompt = build_focused_review_prompt(
-            input.metadata,
-            input.annotated_diff,
-            input.file_context,
-            skills_ctx.as_deref(),
-            &input.config.enabled_categories,
-            input.config,
-        );
-        let stats = client.review(&prompt.system, &prompt.user).await?;
+        if input.annotated_diff.len() <= MAX_BATCH_HARD_CHARS {
+            let paths: Vec<String> = input
+                .parsed_diff
+                .files
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            let skills_ctx =
+                select_and_render_skills(&paths, input.annotated_diff, input.base_repo_skills);
+            let prompt = build_focused_review_prompt(
+                input.metadata,
+                input.annotated_diff,
+                input.file_context,
+                skills_ctx.as_deref(),
+                &input.config.enabled_categories,
+                input.config,
+            );
+            let stats = client.review(&prompt.system, &prompt.user).await?;
+            return Ok(OrchestratorOutput {
+                output: stats.output,
+                usage: stats.usage,
+                subagents_run: 1,
+                llm_calls: stats.calls,
+                batches_run: 1,
+                partial_warnings: stats.warnings,
+            });
+        }
+
+        let batches = partition_into_goldfish_batches(input.parsed_diff);
+        let elephant_map = build_elephant_pr_map(input.parsed_diff, input.pr_collisions);
+        let batches_count = batches.len().max(1);
+        let mut combined_findings: Vec<LlmFinding> = Vec::new();
+        let mut total_usage = TokenUsage::default();
+        let mut subagents_run = 0usize;
+        let mut llm_calls = 0usize;
+        let mut partial_warnings = Vec::new();
+        let mut first_err: Option<anyhow::Error> = None;
+
+        for batch_files in batches {
+            let batch_diff = render_files_for_prompt(&batch_files);
+            let batch_paths: Vec<String> = batch_files.iter().map(|f| f.path.clone()).collect();
+            let batch_skills =
+                select_and_render_skills(&batch_paths, &batch_diff, input.base_repo_skills);
+            let scoped_ctx = filter_file_context_for_batch(input.file_context, &batch_paths);
+            let batch_context = merge_elephant_context(&elephant_map, scoped_ctx.as_deref());
+            let prompt = build_focused_review_prompt(
+                input.metadata,
+                &batch_diff,
+                batch_context.as_deref(),
+                batch_skills.as_deref(),
+                &input.config.enabled_categories,
+                input.config,
+            );
+            match client.review(&prompt.system, &prompt.user).await {
+                Ok(stats) => {
+                    subagents_run += 1;
+                    llm_calls += stats.calls;
+                    total_usage.prompt_tokens += stats.usage.prompt_tokens;
+                    total_usage.completion_tokens += stats.usage.completion_tokens;
+                    for w in stats.warnings {
+                        if !partial_warnings.contains(&w) {
+                            partial_warnings.push(w);
+                        }
+                    }
+                    combined_findings.extend(stats.output.findings);
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "Single-pass batch review failed");
+                    partial_warnings.push(format!("batch review failed: {err}"));
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if subagents_run == 0 {
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+        }
+        dedup_candidates_by_location(&mut combined_findings);
         return Ok(OrchestratorOutput {
-            output: stats.output,
-            usage: stats.usage,
-            subagents_run: 1,
-            llm_calls: stats.calls,
-            batches_run: 1,
-            partial_warnings: stats.warnings,
+            output: LlmReviewOutput {
+                findings: combined_findings,
+            },
+            usage: total_usage,
+            subagents_run,
+            llm_calls,
+            batches_run: batches_count,
+            partial_warnings,
         });
     }
 
@@ -256,7 +371,8 @@ pub async fn run_orchestrated_review(
         let batch_paths: Vec<String> = batch_files.iter().map(|f| f.path.clone()).collect();
         let batch_skills =
             select_and_render_skills(&batch_paths, &batch_diff, input.base_repo_skills);
-        let batch_context = merge_elephant_context(&elephant_map, input.file_context);
+        let scoped_ctx = filter_file_context_for_batch(input.file_context, &batch_paths);
+        let batch_context = merge_elephant_context(&elephant_map, scoped_ctx.as_deref());
 
         let logic_fut = async {
             if logic_cats.is_empty() {
@@ -467,6 +583,48 @@ fn dedup_candidates_by_location(findings: &mut Vec<LlmFinding>) {
     }
 }
 
+/// Filters rendered AST `<file_context>` so each Goldfish batch only receives AST blocks
+/// for files present in that batch (plus compact cross-file definitions / paired tests),
+/// capped at `MAX_BATCH_CONTEXT_CHARS`.
+fn filter_file_context_for_batch(
+    file_context: Option<&str>,
+    batch_paths: &[String],
+) -> Option<String> {
+    let raw = file_context?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+
+    let path_set: std::collections::HashSet<&str> =
+        batch_paths.iter().map(String::as_str).collect();
+    let mut out = String::new();
+    let mut keep_section = false;
+
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("=== File: ") {
+            let section_path = rest.split(" (").next().unwrap_or("").trim();
+            keep_section = path_set.contains(section_path);
+        } else if line.starts_with("=== ") {
+            keep_section = true;
+        }
+
+        if keep_section {
+            if out.len() + line.len() + 1 > MAX_BATCH_CONTEXT_CHARS {
+                break;
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn merge_elephant_context(elephant_map: &str, file_context: Option<&str>) -> Option<String> {
     let mut buf = elephant_map.to_string();
     if let Some(ctx) = file_context.map(str::trim).filter(|s| !s.is_empty()) {
@@ -615,5 +773,60 @@ diff --git a/src/b.ts b/src/b.ts
                 batches.iter().map(|b| b.len()).collect::<Vec<_>>()
             );
         }
+    }
+
+    #[test]
+    fn splits_oversized_single_hunk_and_never_exceeds_hard_batch_cap() {
+        // 15 files each with a single 400-line hunk (~18KB per file, >270KB total).
+        // Must split single hunks AND allow > MAX_GOLDFISH_BATCHES instead of creating mega-batches.
+        let body = "export const item = 'some_long_identifier_for_testing_123456';\n".repeat(400);
+        let added: String = body.lines().map(|l| format!("+{l}\n")).collect();
+        let mut raw_diff = String::new();
+        for i in 0..15 {
+            raw_diff.push_str(&format!(
+                "diff --git a/src/big_{i}.ts b/src/big_{i}.ts\n\
+                 --- a/src/big_{i}.ts\n\
+                 +++ b/src/big_{i}.ts\n\
+                 @@ -1 +1,400 @@\n{added}"
+            ));
+        }
+
+        let parsed = parse_unified_diff(&raw_diff, &ReviewConfig::default());
+        let batches = partition_into_goldfish_batches(&parsed);
+        assert!(
+            batches.len() > MAX_GOLDFISH_BATCHES,
+            "expected > {} batches to avoid mega-batches, got {}",
+            MAX_GOLDFISH_BATCHES,
+            batches.len()
+        );
+        for batch in &batches {
+            let rendered_len = render_files_for_prompt(batch).len();
+            assert!(
+                rendered_len <= MAX_BATCH_HARD_CHARS,
+                "batch exceeded hard cap: {rendered_len} > {MAX_BATCH_HARD_CHARS}"
+            );
+        }
+    }
+
+    #[test]
+    fn filters_file_context_to_only_files_in_batch() {
+        let full_ctx = "\
+=== File: src/a.rs (rust) ===
+-- Imports --
+use std::io;
+
+=== File: src/b.rs (rust) ===
+-- Imports --
+use std::fs;
+
+=== Cross-File Symbol Definitions ===
+fn helper() {}
+";
+        let batch_paths = vec!["src/b.rs".to_string()];
+        let filtered =
+            filter_file_context_for_batch(Some(full_ctx), &batch_paths).expect("filtered ctx");
+        assert!(!filtered.contains("src/a.rs"));
+        assert!(filtered.contains("src/b.rs"));
+        assert!(filtered.contains("Cross-File Symbol Definitions"));
     }
 }
