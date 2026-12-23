@@ -20,7 +20,7 @@
   <img src="assets/guardian-processing.svg" alt="Guardian knight slicing incoming bugs" width="336" height="120" />
 </p>
 
-## Why Guardian (`v1.3.8`)?
+## Why Guardian (`v1.4.0`)?
 
 Most AI PR reviewers flood pull requests with style nitpicks, hallucinated line numbers, and repeated comments on every push. Guardian combines **Elephant–Goldfish orchestration** with a **deterministic 7-stage noise funnel** in Rust:
 
@@ -135,6 +135,8 @@ guardian review --provider claude-cli --model sonnet --staged
 guardian serve --provider nous --model qwen/qwen4-35b-a3b --deep \
   --app-id 123456 --app-private-key-file ./guardian-rev.pem --webhook-secret "$GUARDIAN_WEBHOOK_SECRET"
 
+guardian review --use nous --staged
+guardian providers
 guardian learn --pr owner/repo#123 --out .guardian/skills/learned.md
 guardian validate .guardian.yml
 guardian doctor --provider nous --check-network
