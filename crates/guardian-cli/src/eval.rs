@@ -12,7 +12,7 @@ use guardian_core::types::{LlmReviewOutput, PrMetadata, ReviewConfig, Severity, 
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig};
+use crate::llm::{resolve_provider, LlmProviderKind, OpenAiCompatibleClient, OpenAiCompatibleConfig};
 use crate::CliSeverity;
 
 #[derive(Debug, Clone, Args)]
@@ -32,6 +32,10 @@ pub struct EvalArgs {
     /// Number of passes per case to measure non-determinism (Level B)
     #[arg(long, default_value_t = 1)]
     pub runs: usize,
+
+    /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+    #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
+    pub provider: Option<LlmProviderKind>,
 
     /// OpenAI-compatible base URL (required unless `--offline`)
     #[arg(
@@ -145,14 +149,12 @@ pub async fn run_eval(args: EvalArgs) -> Result<EvalReport> {
             .model
             .clone()
             .context("--model (or GUARDIAN_LLM_MODEL) is required unless --offline is set")?;
-        let api_key = std::env::var(&args.api_key_env)
-            .ok()
-            .filter(|s| !s.trim().is_empty());
+        let resolved = resolve_provider(args.provider, &args.base_url, &args.api_key_env)?;
         let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            base_url: args.base_url.clone(),
+            base_url: resolved.base_url,
             model: model.clone(),
             fallback_model: None,
-            api_key,
+            api_key: resolved.api_key,
             allow_insecure_http: args.allow_insecure_http,
             timeout_secs: args.timeout_secs,
         })?;

@@ -1,12 +1,202 @@
 //! OpenAI-compatible LLM adapter (`/v1/chat/completions`) with URL safety, retries, and JSON repair.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use clap::ValueEnum;
 use guardian_core::parse_llm_output;
 use guardian_core::types::LlmReviewOutput;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://localhost:11434/v1";
+pub const DEFAULT_NOUS_BASE_URL: &str = "https://inference-api.nousresearch.com/v1";
+pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
+pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const DEFAULT_HERMES_PROXY_URL: &str = "http://127.0.0.1:8645/v1";
+
+/// Supported LLM / subscription provider presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LlmProviderKind {
+    Openai,
+    Ollama,
+    Nous,
+    Xai,
+    Hermes,
+    Openrouter,
+    Gemini,
+}
+
+impl LlmProviderKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Openai => "openai",
+            Self::Ollama => "ollama",
+            Self::Nous => "nous",
+            Self::Xai => "xai",
+            Self::Hermes => "hermes",
+            Self::Openrouter => "openrouter",
+            Self::Gemini => "gemini",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProvider {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub source_label: String,
+}
+
+fn read_env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_hermes_proxy_token() -> Option<String> {
+    let home_dir = read_env_nonempty("HERMES_HOME")
+        .map(PathBuf::from)
+        .or_else(|| read_env_nonempty("HOME").map(|h| PathBuf::from(h).join(".hermes")))?;
+    let token_path = home_dir.join("proxy_token");
+    std::fs::read_to_string(token_path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves effective `(base_url, api_key, source_label)` from an optional `--provider` preset,
+/// explicit `--base-url`, and `--api-key-env` (plus Hermes OAuth proxy fallback for `nous`/`xai`/`hermes`).
+pub fn resolve_provider(
+    provider: Option<LlmProviderKind>,
+    base_url: &str,
+    api_key_env: &str,
+) -> Result<ResolvedProvider> {
+    let trimmed_url = base_url.trim().trim_end_matches('/');
+    let is_default_url = trimmed_url == DEFAULT_OPENAI_BASE_URL;
+    let env_key = read_env_nonempty(api_key_env);
+
+    match provider {
+        None => Ok(ResolvedProvider {
+            base_url: trimmed_url.to_string(),
+            api_key: env_key,
+            source_label: "custom / openai-compatible".to_string(),
+        }),
+        Some(LlmProviderKind::Openai) => Ok(ResolvedProvider {
+            base_url: trimmed_url.to_string(),
+            api_key: env_key.or_else(|| read_env_nonempty("OPENAI_API_KEY")),
+            source_label: "OpenAI".to_string(),
+        }),
+        Some(LlmProviderKind::Ollama) => Ok(ResolvedProvider {
+            base_url: if is_default_url {
+                DEFAULT_OLLAMA_BASE_URL.to_string()
+            } else {
+                trimmed_url.to_string()
+            },
+            api_key: env_key,
+            source_label: "Ollama (local)".to_string(),
+        }),
+        Some(LlmProviderKind::Nous) => {
+            if let Some(key) = env_key.or_else(|| read_env_nonempty("NOUS_API_KEY")) {
+                return Ok(ResolvedProvider {
+                    base_url: if is_default_url {
+                        DEFAULT_NOUS_BASE_URL.to_string()
+                    } else {
+                        trimmed_url.to_string()
+                    },
+                    api_key: Some(key),
+                    source_label: "Nous Portal (API key)".to_string(),
+                });
+            }
+            if let Some(proxy_tok) = read_hermes_proxy_token() {
+                return Ok(ResolvedProvider {
+                    base_url: if is_default_url {
+                        DEFAULT_HERMES_PROXY_URL.to_string()
+                    } else {
+                        trimmed_url.to_string()
+                    },
+                    api_key: Some(proxy_tok),
+                    source_label: "Nous Portal (via Hermes OAuth proxy)".to_string(),
+                });
+            }
+            if !is_default_url {
+                return Ok(ResolvedProvider {
+                    base_url: trimmed_url.to_string(),
+                    api_key: None,
+                    source_label: "Nous Portal (custom URL)".to_string(),
+                });
+            }
+            bail!(
+                "ERR_NOUS_AUTH: NOUS_API_KEY is not set and ~/.hermes/proxy_token was not found. Set NOUS_API_KEY or run `hermes portal` and `hermes proxy start --provider nous`."
+            );
+        }
+        Some(LlmProviderKind::Xai) => {
+            if let Some(key) = env_key.or_else(|| read_env_nonempty("XAI_API_KEY")) {
+                return Ok(ResolvedProvider {
+                    base_url: if is_default_url {
+                        DEFAULT_XAI_BASE_URL.to_string()
+                    } else {
+                        trimmed_url.to_string()
+                    },
+                    api_key: Some(key),
+                    source_label: "xAI Grok (API key)".to_string(),
+                });
+            }
+            if let Some(proxy_tok) = read_hermes_proxy_token() {
+                return Ok(ResolvedProvider {
+                    base_url: if is_default_url {
+                        DEFAULT_HERMES_PROXY_URL.to_string()
+                    } else {
+                        trimmed_url.to_string()
+                    },
+                    api_key: Some(proxy_tok),
+                    source_label: "xAI Grok (via Hermes OAuth proxy)".to_string(),
+                });
+            }
+            bail!(
+                "ERR_XAI_AUTH: XAI_API_KEY is not set and ~/.hermes/proxy_token was not found. Set XAI_API_KEY or run `hermes proxy start --provider xai`."
+            );
+        }
+        Some(LlmProviderKind::Hermes) => {
+            if let Some(key) = env_key.or_else(read_hermes_proxy_token) {
+                return Ok(ResolvedProvider {
+                    base_url: if is_default_url {
+                        DEFAULT_HERMES_PROXY_URL.to_string()
+                    } else {
+                        trimmed_url.to_string()
+                    },
+                    api_key: Some(key),
+                    source_label: "Hermes OAuth proxy".to_string(),
+                });
+            }
+            bail!(
+                "ERR_HERMES_AUTH: ~/.hermes/proxy_token was not found. Start Hermes proxy with `hermes proxy start`."
+            );
+        }
+        Some(LlmProviderKind::Openrouter) => Ok(ResolvedProvider {
+            base_url: if is_default_url {
+                DEFAULT_OPENROUTER_BASE_URL.to_string()
+            } else {
+                trimmed_url.to_string()
+            },
+            api_key: env_key.or_else(|| read_env_nonempty("OPENROUTER_API_KEY")),
+            source_label: "OpenRouter".to_string(),
+        }),
+        Some(LlmProviderKind::Gemini) => Ok(ResolvedProvider {
+            base_url: if is_default_url {
+                DEFAULT_GEMINI_BASE_URL.to_string()
+            } else {
+                trimmed_url.to_string()
+            },
+            api_key: env_key.or_else(|| read_env_nonempty("GEMINI_API_KEY")),
+            source_label: "Google Gemini (OpenAI-compat)".to_string(),
+        }),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OpenAiCompatibleConfig {
@@ -135,10 +325,13 @@ impl OpenAiCompatibleClient {
         if let Some(key) = &self.cfg.api_key {
             req = req.bearer_auth(key);
         }
-        let resp = req
-            .send()
-            .await
-            .context("failed to reach LLM /models endpoint")?;
+        let resp = req.send().await.with_context(|| {
+            if self.cfg.base_url.contains("127.0.0.1:8645") {
+                "failed to reach Hermes proxy at http://127.0.0.1:8645 (start it with: hermes proxy start --provider nous)"
+            } else {
+                "failed to reach LLM /models endpoint"
+            }
+        })?;
         if !resp.status().is_success() {
             bail!("LLM /models returned HTTP {}", resp.status());
         }
@@ -364,10 +557,13 @@ impl OpenAiCompatibleClient {
                 req = req.bearer_auth(key);
             }
 
-            let resp = req
-                .send()
-                .await
-                .context("ERR_LLM_NETWORK: failed sending chat completion request")?;
+            let resp = req.send().await.with_context(|| {
+                if self.cfg.base_url.contains("127.0.0.1:8645") {
+                    "ERR_LLM_NETWORK: failed connecting to Hermes proxy at http://127.0.0.1:8645 (start it with: hermes proxy start --provider nous)"
+                } else {
+                    "ERR_LLM_NETWORK: failed sending chat completion request"
+                }
+            })?;
 
             let status = resp.status();
             if status.is_success() {
@@ -532,5 +728,28 @@ mod tests {
             .expect("fallback model should succeed");
         assert!(stats.output.findings.is_empty());
         assert_eq!(stats.usage.prompt_tokens, 15);
+    }
+
+    #[test]
+    fn resolves_provider_presets_cleanly() {
+        let ollama = resolve_provider(Some(LlmProviderKind::Ollama), DEFAULT_OPENAI_BASE_URL, "GUARDIAN_LLM_API_KEY")
+            .expect("ollama preset");
+        assert_eq!(ollama.base_url, DEFAULT_OLLAMA_BASE_URL);
+
+        let openrouter = resolve_provider(
+            Some(LlmProviderKind::Openrouter),
+            DEFAULT_OPENAI_BASE_URL,
+            "GUARDIAN_LLM_API_KEY",
+        )
+        .expect("openrouter preset");
+        assert_eq!(openrouter.base_url, DEFAULT_OPENROUTER_BASE_URL);
+
+        let custom = resolve_provider(
+            Some(LlmProviderKind::Nous),
+            "https://custom-nous.example.com/v1",
+            "GUARDIAN_LLM_API_KEY",
+        )
+        .expect("custom nous url");
+        assert_eq!(custom.base_url, "https://custom-nous.example.com/v1");
     }
 }

@@ -25,7 +25,7 @@ use guardian_core::types::{
     ReviewUsageMetrics, Severity,
 };
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
-use llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig, TokenUsage};
+use llm::{resolve_provider, LlmProviderKind, OpenAiCompatibleClient, OpenAiCompatibleConfig, TokenUsage};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -80,6 +80,10 @@ enum Commands {
         /// GitHub PR (`owner/repo#123` or URL). Auto-detected in GitHub Actions if omitted.
         #[arg(long, env = "GUARDIAN_PR")]
         pr: Option<String>,
+
+        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+        #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
+        provider: Option<LlmProviderKind>,
 
         /// OpenAI-compatible base URL (e.g. `https://api.openai.com/v1` or `http://100.82.189.71:11434/v1`)
         #[arg(
@@ -176,6 +180,10 @@ enum Commands {
 
     /// Validate environment, URL safety, and LLM / GitHub connectivity
     Doctor {
+        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+        #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
+        provider: Option<LlmProviderKind>,
+
         #[arg(
             long,
             env = "GUARDIAN_LLM_BASE_URL",
@@ -207,6 +215,7 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Doctor {
+            provider,
             base_url,
             model,
             api_key_env,
@@ -214,6 +223,7 @@ async fn main() -> Result<()> {
             check_network,
         } => {
             run_doctor(
+                provider,
                 &base_url,
                 model.as_deref(),
                 &api_key_env,
@@ -253,28 +263,29 @@ async fn main() -> Result<()> {
 }
 
 async fn run_doctor(
+    provider: Option<LlmProviderKind>,
     base_url: &str,
     model: Option<&str>,
     api_key_env: &str,
     allow_insecure_http: bool,
     check_network: bool,
 ) -> Result<()> {
-    let validated_url = llm::validate_base_url(base_url, allow_insecure_http)?;
-    let has_llm_key = std::env::var(api_key_env)
-        .map(|v| !v.trim().is_empty())
-        .unwrap_or(false);
+    let resolved = resolve_provider(provider, base_url, api_key_env)?;
+    let validated_url = llm::validate_base_url(&resolved.base_url, allow_insecure_http)?;
+    let has_llm_key = resolved.api_key.is_some();
     let has_gh_token = std::env::var("GITHUB_TOKEN")
         .map(|v| !v.trim().is_empty())
         .unwrap_or(false);
 
     println!("Guardian v{} doctor", guardian_core::VERSION);
+    println!("  provider       : {}", resolved.source_label);
     println!("  base_url       : {validated_url} (OK)");
     println!(
         "  model          : {}",
         model.unwrap_or("<not set: pass --model or GUARDIAN_LLM_MODEL>")
     );
     println!(
-        "  {api_key_env:<14} : {}",
+        "  auth           : {}",
         if has_llm_key {
             "present (masked)"
         } else {
@@ -295,7 +306,7 @@ async fn run_doctor(
             base_url: validated_url,
             model: model.unwrap_or("doctor-probe").to_string(),
             fallback_model: None,
-            api_key: std::env::var(api_key_env).ok().filter(|s| !s.is_empty()),
+            api_key: resolved.api_key,
             allow_insecure_http,
             timeout_secs: 15,
         })?;
@@ -355,6 +366,7 @@ pub struct ReviewExecutionParams {
     pub staged: bool,
     pub base: Option<String>,
     pub pr: Option<String>,
+    pub provider: Option<LlmProviderKind>,
     pub base_url: String,
     pub model: Option<String>,
     pub fallback_model: Option<String>,
@@ -417,6 +429,7 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
         base,
         deep,
         pr,
+        provider,
         base_url,
         model,
         fallback_model,
@@ -446,6 +459,7 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
             staged,
             base,
             pr,
+            provider,
             base_url,
             model,
             fallback_model,
@@ -507,14 +521,12 @@ pub async fn execute_challenger_with_token(params: ReviewExecutionParams) -> Res
         .or(params.model.as_deref())
         .ok_or_else(|| anyhow::anyhow!("ERR_MISSING_MODEL: pass --model"))?
         .to_string();
-    let api_key = std::env::var(&params.api_key_env)
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let resolved = resolve_provider(params.provider, &params.base_url, &params.api_key_env)?;
     let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-        base_url: params.base_url,
+        base_url: resolved.base_url,
         model,
         fallback_model: params.fallback_model,
-        api_key,
+        api_key: resolved.api_key,
         allow_insecure_http: params.allow_insecure_http,
         timeout_secs: params.timeout_secs,
     })?;
@@ -554,6 +566,7 @@ pub async fn execute_review_with_token(
         staged,
         base,
         pr,
+        provider,
         base_url,
         model,
         fallback_model,
@@ -867,14 +880,12 @@ pub async fn execute_review_with_token(
                 partial_warnings: Vec::new(),
             })
         } else {
-            let api_key = std::env::var(&api_key_env)
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let resolved = resolve_provider(provider, &base_url, &api_key_env)?;
             let llm_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-                base_url,
+                base_url: resolved.base_url,
                 model: model_label.clone(),
                 fallback_model: fallback_model.clone(),
-                api_key,
+                api_key: resolved.api_key,
                 allow_insecure_http,
                 timeout_secs,
             })?;
