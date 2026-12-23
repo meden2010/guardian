@@ -353,6 +353,10 @@ impl OpenAiCompatibleClient {
     /// `OLLAMA_NUM_PARALLEL=1` and trigger timeouts.
     pub fn is_local_endpoint(&self) -> bool {
         let url = self.cfg.base_url.to_ascii_lowercase();
+        // Hermes OAuth proxy (`:8645`) forwards to cloud providers (Nous/xAI), not local GPU VRAM.
+        if url.contains(":8645") {
+            return false;
+        }
         if url.contains(":11434") {
             return true;
         }
@@ -690,6 +694,17 @@ mod tests {
         })
         .expect("cloud client");
         assert!(!cloud_client.is_local_endpoint());
+
+        let hermes_proxy_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+            base_url: DEFAULT_HERMES_PROXY_URL.to_string(),
+            model: "qwen/qwen4-35b-a3b".to_string(),
+            fallback_model: None,
+            api_key: None,
+            allow_insecure_http: true,
+            timeout_secs: 10,
+        })
+        .expect("hermes proxy client");
+        assert!(!hermes_proxy_client.is_local_endpoint());
     }
 
     #[tokio::test]
