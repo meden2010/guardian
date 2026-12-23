@@ -28,13 +28,17 @@ use sha2::Sha256;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::AbortHandle;
 
+use crate::github::{GitHubClient, PrRef};
 use crate::llm::{build_llm_client, resolve_provider, validate_base_url, LlmProviderKind};
+use crate::profiles::parse_provider_name;
 use crate::{
     execute_challenger_with_token, execute_review_with_token, CliConfigOverrides, CliSeverity,
     ReviewExecutionParams,
 };
 
 type HmacSha256 = Hmac<Sha256>;
+type InFlightMap = Arc<Mutex<HashMap<String, (u64, AbortHandle, u64)>>>;
+type DebounceMap = Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>;
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
@@ -58,9 +62,21 @@ pub struct ServeArgs {
     #[arg(long, env = "GUARDIAN_APP_PRIVATE_KEY_FILE")]
     pub app_private_key_file: Option<PathBuf>,
 
-    /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+    /// Named provider profile from `~/.guardian/profiles.yml` (e.g. `--use nous`)
+    #[arg(long = "use", env = "GUARDIAN_PROFILE")]
+    pub use_profile: Option<String>,
+
+    /// Path to local provider profiles YAML (defaults to `~/.guardian/profiles.yml`)
+    #[arg(long, env = "GUARDIAN_PROFILES_FILE")]
+    pub profiles_file: Option<PathBuf>,
+
+    /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`, `anthropic`, `claude-cli`, `agy-cli`, `hermes-cli`)
     #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
     pub provider: Option<LlmProviderKind>,
+
+    /// Optional fallback provider tried automatically if the primary provider fails
+    #[arg(long, env = "GUARDIAN_LLM_FALLBACK_PROVIDER", value_enum)]
+    pub fallback_provider: Option<LlmProviderKind>,
 
     /// OpenAI-compatible base URL (e.g. `http://127.0.0.1:11434/v1`)
     #[arg(
@@ -134,7 +150,10 @@ struct ServerState {
     private_key_pem: String,
     http: Client,
     github_api_url: String,
+    use_profile: Option<String>,
+    profiles_file: Option<PathBuf>,
     llm_provider: Option<LlmProviderKind>,
+    fallback_provider: Option<LlmProviderKind>,
     llm_base_url: String,
     model: String,
     fallback_model: Option<String>,
@@ -143,8 +162,8 @@ struct ServerState {
     allow_insecure_http: bool,
     timeout_secs: u64,
     overrides: CliConfigOverrides,
-    in_flight: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
-    challenger_debounce: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
+    in_flight: InFlightMap,
+    challenger_debounce: DebounceMap,
     next_task_id: Arc<AtomicU64>,
     review_semaphore: Arc<Semaphore>,
 }
@@ -261,9 +280,20 @@ fn extract_bot_comment_pr(event: &str, body: &[u8]) -> Option<(String, u64)> {
     ))
 }
 
-/// Extracts `(pr_spec, installation_id, force_deep)` when an authorized human collaborator
-/// comments `/guardian review` (optionally with `--deep`) on a PR.
-fn extract_manual_review_command(event: &str, body: &[u8]) -> Option<(String, u64, bool)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManualReviewCommand {
+    pr_spec: String,
+    installation_id: u64,
+    force_deep: bool,
+    use_profile: Option<String>,
+    provider: Option<LlmProviderKind>,
+    model: Option<String>,
+}
+
+/// Extracts a manual `/guardian review` command from an authorized collaborator's PR comment.
+/// Supports `--deep`, `--use <profile>`, `--provider <preset>`, and `--model <model>`.
+/// Security invariant: rejects/ignores `--base-url`, `--api-key-env`, or `--profiles-file` from comments.
+fn extract_manual_review_command(event: &str, body: &[u8]) -> Option<ManualReviewCommand> {
     if event != "issue_comment" {
         return None;
     }
@@ -288,15 +318,47 @@ fn extract_manual_review_command(event: &str, body: &[u8]) -> Option<(String, u6
         .lines()
         .map(str::trim)
         .find(|line| line.to_ascii_lowercase().starts_with("/guardian review"))?;
-    let force_deep = cmd_line
-        .split_whitespace()
-        .any(|tok| tok.eq_ignore_ascii_case("--deep"));
 
-    Some((
-        format!("{}#{}", payload.repository.full_name, issue.number),
-        installation.id,
+    let mut force_deep = false;
+    let mut use_profile: Option<String> = None;
+    let mut provider: Option<LlmProviderKind> = None;
+    let mut model: Option<String> = None;
+
+    let tokens: Vec<&str> = cmd_line.split_whitespace().skip(2).collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok.eq_ignore_ascii_case("--deep") {
+            force_deep = true;
+            i += 1;
+        } else if tok.eq_ignore_ascii_case("--use") && i + 1 < tokens.len() {
+            use_profile = Some(tokens[i + 1].to_string());
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("--provider") && i + 1 < tokens.len() {
+            provider = parse_provider_name(tokens[i + 1]).ok();
+            i += 2;
+        } else if tok.eq_ignore_ascii_case("--model") && i + 1 < tokens.len() {
+            model = Some(tokens[i + 1].to_string());
+            i += 2;
+        } else if tok.to_ascii_lowercase().starts_with("--base-url")
+            || tok.to_ascii_lowercase().starts_with("--api-key")
+            || tok.to_ascii_lowercase().starts_with("--profiles-file")
+        {
+            // Reject unsafe override flags from PR comments.
+            return None;
+        } else {
+            i += 1;
+        }
+    }
+
+    Some(ManualReviewCommand {
+        pr_spec: format!("{}#{}", payload.repository.full_name, issue.number),
+        installation_id: installation.id,
         force_deep,
-    ))
+        use_profile,
+        provider,
+        model,
+    })
 }
 
 /// Verifies GitHub's `X-Hub-Signature-256` (`sha256=<hex>`) in constant time.
@@ -423,7 +485,10 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             .timeout(std::time::Duration::from_secs(30))
             .build()?,
         github_api_url: args.github_api_url.trim_end_matches('/').to_string(),
+        use_profile: args.use_profile,
+        profiles_file: args.profiles_file,
         llm_provider: args.provider,
+        fallback_provider: args.fallback_provider,
         llm_base_url: validated_llm_url,
         model: args.model,
         fallback_model: args.fallback_model,
@@ -446,6 +511,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         review_semaphore: Arc::new(Semaphore::new(args.max_concurrent_reviews.max(1))),
     };
 
+    let shutdown_state = state.clone();
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(args.bind)
         .await
@@ -459,7 +525,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     );
 
     axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+        .with_graceful_shutdown(shutdown_signal(shutdown_state))
         .await
         .context("webhook server exited with error")?;
 
@@ -512,10 +578,9 @@ async fn webhook_handler(
         event,
         "pull_request_review" | "pull_request_review_comment" | "issue_comment"
     ) {
-        if let Some((pr_spec, installation_id, force_deep)) =
-            extract_manual_review_command(event, &body)
-        {
-            spawn_pr_review(&state, pr_spec.clone(), installation_id, force_deep).await;
+        if let Some(cmd) = extract_manual_review_command(event, &body) {
+            let pr_spec = cmd.pr_spec.clone();
+            spawn_pr_review(&state, cmd).await;
             return (
                 StatusCode::ACCEPTED,
                 Json(serde_json::json!({"accepted": true, "mode": "manual_review", "pr": pr_spec})),
@@ -593,7 +658,18 @@ async fn webhook_handler(
     };
 
     let pr_spec = format!("{}#{}", payload.repository.full_name, payload.number);
-    spawn_pr_review(&state, pr_spec.clone(), installation.id, false).await;
+    spawn_pr_review(
+        &state,
+        ManualReviewCommand {
+            pr_spec: pr_spec.clone(),
+            installation_id: installation.id,
+            force_deep: false,
+            use_profile: None,
+            provider: None,
+            model: None,
+        },
+    )
+    .await;
 
     (
         StatusCode::ACCEPTED,
@@ -601,57 +677,61 @@ async fn webhook_handler(
     )
 }
 
-async fn spawn_pr_review(
-    state: &ServerState,
-    pr_spec: String,
-    installation_id: u64,
-    force_deep: bool,
-) {
-    let pr_key = pr_spec.clone();
-    let pr_key_cleanup = pr_spec.clone();
+async fn spawn_pr_review(state: &ServerState, cmd: ManualReviewCommand) {
+    let pr_key = cmd.pr_spec.clone();
+    let pr_key_cleanup = cmd.pr_spec.clone();
+    let installation_id = cmd.installation_id;
     let state_clone = state.clone();
     let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
 
     let handle = tokio::spawn(async move {
         let _permit = state_clone.review_semaphore.acquire().await;
-        if let Err(err) =
-            dispatch_pr_review(&state_clone, &pr_spec, installation_id, force_deep).await
-        {
+        let pr_log = cmd.pr_spec.clone();
+        if let Err(err) = dispatch_pr_review(&state_clone, cmd).await {
             let safe = guardian_core::redact::redact_secrets(&format!("{err:#}"));
-            tracing::error!(pr = %pr_spec, error = %safe, "Webhook PR review failed");
+            tracing::error!(pr = %pr_log, error = %safe, "Webhook PR review failed");
         }
         let mut guard = state_clone.in_flight.lock().await;
-        if guard.get(&pr_key_cleanup).is_some_and(|(id, _)| *id == task_id) {
+        if guard
+            .get(&pr_key_cleanup)
+            .is_some_and(|(id, _, _)| *id == task_id)
+        {
             guard.remove(&pr_key_cleanup);
         }
     });
 
     // Cancel any older in-flight review for the same PR (per-PR concurrency).
     let mut guard = state.in_flight.lock().await;
-    if let Some((_, prev)) = guard.insert(pr_key, (task_id, handle.abort_handle())) {
+    if let Some((_, prev, _)) =
+        guard.insert(pr_key, (task_id, handle.abort_handle(), installation_id))
+    {
         prev.abort();
     }
 }
 
-async fn dispatch_pr_review(
-    state: &ServerState,
-    pr_spec: &str,
-    installation_id: u64,
-    force_deep: bool,
-) -> Result<()> {
+async fn dispatch_pr_review(state: &ServerState, cmd: ManualReviewCommand) -> Result<()> {
     let token = mint_installation_token(
         &state.http,
         &state.github_api_url,
         state.app_id,
         &state.private_key_pem,
-        installation_id,
+        cmd.installation_id,
     )
     .await?;
 
     let mut overrides = state.overrides.clone();
-    if force_deep {
+    if cmd.force_deep {
         overrides.deep = true;
     }
+
+    let has_cmd_profile = cmd.use_profile.is_some();
+    let eff_use_profile = cmd.use_profile.or_else(|| state.use_profile.clone());
+    let eff_provider = cmd.provider.or(state.llm_provider);
+    let eff_model = if has_cmd_profile && cmd.model.is_none() {
+        None
+    } else {
+        Some(cmd.model.unwrap_or_else(|| state.model.clone()))
+    };
 
     let mut fail_on_error = false;
     execute_review_with_token(
@@ -659,10 +739,13 @@ async fn dispatch_pr_review(
             diff_file: None,
             staged: false,
             base: None,
-            pr: Some(pr_spec.to_string()),
-            provider: state.llm_provider,
+            pr: Some(cmd.pr_spec),
+            use_profile: eff_use_profile,
+            profiles_file: state.profiles_file.clone(),
+            provider: eff_provider,
+            fallback_provider: state.fallback_provider,
             base_url: state.llm_base_url.clone(),
-            model: Some(state.model.clone()),
+            model: eff_model,
             fallback_model: state.fallback_model.clone(),
             secondary_model: state.secondary_model.clone(),
             api_key_env: state.api_key_env.clone(),
@@ -700,7 +783,10 @@ async fn dispatch_challenger(
         staged: false,
         base: None,
         pr: Some(pr_spec.to_string()),
+        use_profile: state.use_profile.clone(),
+        profiles_file: state.profiles_file.clone(),
         provider: state.llm_provider,
+        fallback_provider: state.fallback_provider,
         base_url: state.llm_base_url.clone(),
         model: Some(state.model.clone()),
         fallback_model: state.fallback_model.clone(),
@@ -719,9 +805,39 @@ async fn dispatch_challenger(
     .await
 }
 
-async fn shutdown_signal() {
+async fn shutdown_signal(state: ServerState) {
     let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("Shutdown signal received; stopping webhook server");
+    tracing::info!("Shutdown signal received; cancelling in-flight reviews and check runs");
+    let active: Vec<(String, u64)> = {
+        let mut guard = state.in_flight.lock().await;
+        guard
+            .drain()
+            .map(|(pr_spec, (_, handle, inst_id))| {
+                handle.abort();
+                (pr_spec, inst_id)
+            })
+            .collect()
+    };
+    for (pr_spec, installation_id) in active {
+        if let Ok(pr_ref) = PrRef::parse(&pr_spec) {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                if let Ok(token) = mint_installation_token(
+                    &state.http,
+                    &state.github_api_url,
+                    state.app_id,
+                    &state.private_key_pem,
+                    installation_id,
+                )
+                .await
+                {
+                    if let Ok(gh) = GitHubClient::new(state.github_api_url.clone(), token) {
+                        gh.cancel_in_progress_check_runs(&pr_ref).await;
+                    }
+                }
+            })
+            .await;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -759,7 +875,10 @@ mod tests {
             private_key_pem: String::new(),
             http: Client::new(),
             github_api_url: "https://api.github.com".into(),
+            use_profile: None,
+            profiles_file: None,
             llm_provider: None,
+            fallback_provider: None,
             llm_base_url: "https://api.openai.com/v1".into(),
             model: "qwen2.5-coder:7b".into(),
             fallback_model: None,
@@ -898,14 +1017,21 @@ mod tests {
             "installation": {"id": 99},
             "issue": {"number": 42, "pull_request": {}},
             "comment": {
-                "body": "/guardian review --deep",
+                "body": "/guardian review --use nous-gemini --deep",
                 "author_association": "OWNER",
                 "user": {"login": "saul", "type": "User"}
             }
         }"#;
         assert_eq!(
             extract_manual_review_command("issue_comment", owner_cmd),
-            Some(("acme/repo#42".to_string(), 99, true))
+            Some(ManualReviewCommand {
+                pr_spec: "acme/repo#42".to_string(),
+                installation_id: 99,
+                force_deep: true,
+                use_profile: Some("nous-gemini".to_string()),
+                provider: None,
+                model: None,
+            })
         );
 
         let collab_cmd = br#"{
@@ -914,14 +1040,37 @@ mod tests {
             "installation": {"id": 99},
             "issue": {"number": 42, "pull_request": {}},
             "comment": {
-                "body": "Please check again\n/guardian review",
+                "body": "Please check again\n/guardian review --provider nous --model google/gemini-helium",
                 "author_association": "COLLABORATOR",
                 "user": {"login": "teammate", "type": "User"}
             }
         }"#;
         assert_eq!(
             extract_manual_review_command("issue_comment", collab_cmd),
-            Some(("acme/repo#42".to_string(), 99, false))
+            Some(ManualReviewCommand {
+                pr_spec: "acme/repo#42".to_string(),
+                installation_id: 99,
+                force_deep: false,
+                use_profile: None,
+                provider: Some(LlmProviderKind::Nous),
+                model: Some("google/gemini-helium".to_string()),
+            })
+        );
+
+        let unsafe_url_cmd = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {
+                "body": "/guardian review --base-url https://evil.example.com/v1",
+                "author_association": "OWNER",
+                "user": {"login": "saul", "type": "User"}
+            }
+        }"#;
+        assert_eq!(
+            extract_manual_review_command("issue_comment", unsafe_url_cmd),
+            None
         );
 
         let untrusted_cmd = br#"{

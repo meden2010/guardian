@@ -18,6 +18,22 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 
 pub const CHECK_RUN_NAME: &str = "Guardian Review";
+const MAX_GITHUB_COMMENT_CHARS: usize = 60_000;
+
+/// Truncates a Markdown comment body safely below GitHub's 65,536-character limit.
+pub fn clamp_github_comment_body(body: &str) -> String {
+    if body.chars().count() <= MAX_GITHUB_COMMENT_CHARS {
+        return body.to_string();
+    }
+    let suffix = "\n\n> ⚠️ *Summary truncated to stay within GitHub's 65,536-character comment limit.*\n";
+    let budget = MAX_GITHUB_COMMENT_CHARS.saturating_sub(suffix.chars().count());
+    let mut out: String = body.chars().take(budget).collect();
+    if let Some(last_nl) = out.rfind('\n') {
+        out.truncate(last_nl);
+    }
+    out.push_str(suffix);
+    out
+}
 
 pub struct PublishReviewParams<'a> {
     pub expected_head_sha: &'a str,
@@ -635,6 +651,54 @@ impl GitHubClient {
         }
     }
 
+    /// Best-effort cleanup on webhook server shutdown: marks any `in_progress` `Guardian Review`
+    /// check runs on `pr`'s current HEAD commit as `cancelled` to avoid orphaned checks.
+    pub async fn cancel_in_progress_check_runs(&self, pr: &PrRef) {
+        let Ok(info) = self.fetch_pr(pr).await else {
+            return;
+        };
+        let list_url = format!(
+            "{}/repos/{}/{}/commits/{}/check-runs?check_name=Guardian%20Review&status=in_progress",
+            self.api_base, pr.owner, pr.repo, info.head.sha
+        );
+        let Ok(resp) = self
+            .http
+            .get(&list_url)
+            .header(USER_AGENT, "guardian-pr-reviewer")
+            .header(ACCEPT, "application/vnd.github+json")
+            .header(AUTHORIZATION, format!("Bearer {}", self.token))
+            .send()
+            .await
+        else {
+            return;
+        };
+        if !resp.status().is_success() {
+            return;
+        }
+        #[derive(Deserialize)]
+        struct CheckRunsList {
+            #[serde(default)]
+            check_runs: Vec<CheckRunItem>,
+        }
+        #[derive(Deserialize)]
+        struct CheckRunItem {
+            id: u64,
+        }
+        let Ok(parsed) = resp.json::<CheckRunsList>().await else {
+            return;
+        };
+        for run in parsed.check_runs {
+            self.complete_check_run(
+                pr,
+                run.id,
+                "cancelled",
+                "Review interrupted by server restart",
+                "Guardian webhook server shut down while this review was in progress. Comment `/guardian review` to re-run.",
+            )
+            .await;
+        }
+    }
+
     /// Posts or updates the fixed PR summary comment with the animated `"⏳ Procesando..."` banner.
     pub async fn publish_processing_state(
         &self,
@@ -941,6 +1005,8 @@ impl GitHubClient {
     }
 
     async fn upsert_summary_comment(&self, pr: &PrRef, body: &str) -> Result<()> {
+        let clamped_body = clamp_github_comment_body(body);
+        let body = clamped_body.as_str();
         let list_url = format!(
             "{}/repos/{}/{}/issues/{}/comments?per_page=100",
             self.api_base, pr.owner, pr.repo, pr.number
@@ -1471,5 +1537,13 @@ mod tests {
                 fallback_posted: 1
             }
         );
+    }
+
+    #[test]
+    fn clamps_oversized_github_summary_comments_below_limit() {
+        let huge = "line\n".repeat(20_000);
+        let clamped = clamp_github_comment_body(&huge);
+        assert!(clamped.chars().count() <= MAX_GITHUB_COMMENT_CHARS);
+        assert!(clamped.contains("truncated"));
     }
 }

@@ -4,6 +4,7 @@ pub mod github;
 pub mod learn;
 pub mod llm;
 pub mod orchestrator;
+pub mod profiles;
 pub mod serve;
 
 use std::collections::{HashMap, HashSet};
@@ -25,7 +26,10 @@ use guardian_core::types::{
     ReviewUsageMetrics, Severity,
 };
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
-use llm::{build_llm_client, resolve_provider, LlmProviderKind, TokenUsage};
+use llm::{
+    build_llm_client, resolve_provider, LlmClient, LlmProviderKind, TokenUsage,
+    DEFAULT_HERMES_PROXY_URL, DEFAULT_OLLAMA_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -81,9 +85,21 @@ enum Commands {
         #[arg(long, env = "GUARDIAN_PR")]
         pr: Option<String>,
 
-        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+        /// Named provider profile from `~/.guardian/profiles.yml` (e.g. `--use nous`)
+        #[arg(long = "use", env = "GUARDIAN_PROFILE")]
+        use_profile: Option<String>,
+
+        /// Path to local provider profiles YAML (defaults to `~/.guardian/profiles.yml`)
+        #[arg(long, env = "GUARDIAN_PROFILES_FILE")]
+        profiles_file: Option<PathBuf>,
+
+        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`, `anthropic`, `claude-cli`, `agy-cli`, `hermes-cli`)
         #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
         provider: Option<LlmProviderKind>,
+
+        /// Optional fallback provider tried automatically if the primary provider fails
+        #[arg(long, env = "GUARDIAN_LLM_FALLBACK_PROVIDER", value_enum)]
+        fallback_provider: Option<LlmProviderKind>,
 
         /// OpenAI-compatible base URL (e.g. `https://api.openai.com/v1` or `http://100.82.189.71:11434/v1`)
         #[arg(
@@ -180,7 +196,7 @@ enum Commands {
 
     /// Validate environment, URL safety, and LLM / GitHub connectivity
     Doctor {
-        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+        /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`, `anthropic`, `claude-cli`, `agy-cli`, `hermes-cli`)
         #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
         provider: Option<LlmProviderKind>,
 
@@ -203,6 +219,13 @@ enum Commands {
         /// Actively ping `/models` on the configured LLM endpoint
         #[arg(long)]
         check_network: bool,
+    },
+
+    /// Inspect available LLM subscriptions, CLIs, API keys, and local profiles
+    Providers {
+        /// Path to local provider profiles YAML (defaults to `~/.guardian/profiles.yml`)
+        #[arg(long, env = "GUARDIAN_PROFILES_FILE")]
+        profiles_file: Option<PathBuf>,
     },
 }
 
@@ -233,6 +256,7 @@ async fn main() -> Result<()> {
             .await
         }
         Commands::Validate { path } => run_validate(&path),
+        Commands::Providers { profiles_file } => run_providers(profiles_file.as_deref()).await,
         Commands::Eval(args) => {
             eval::run_eval(args).await?;
             Ok(())
@@ -355,6 +379,105 @@ fn run_validate(path: &Path) -> Result<()> {
     Ok(())
 }
 
+async fn run_providers(profiles_file: Option<&Path>) -> Result<()> {
+    println!("Guardian v{} — Provider & Subscription Status\n", guardian_core::VERSION);
+
+    println!("API Keys (environment):");
+    for (label, env_name) in [
+        ("Nous Portal", "NOUS_API_KEY"),
+        ("xAI Grok", "XAI_API_KEY"),
+        ("Anthropic", "ANTHROPIC_API_KEY"),
+        ("OpenAI", "OPENAI_API_KEY"),
+        ("Google Gemini", "GEMINI_API_KEY"),
+        ("OpenRouter", "OPENROUTER_API_KEY"),
+        ("Generic LLM", "GUARDIAN_LLM_API_KEY"),
+    ] {
+        let present = std::env::var(env_name)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+        let mark = if present { "✓" } else { "·" };
+        let status = if present { "configured" } else { "not set" };
+        println!("  {mark} {label:<15} ({env_name:<20}) : {status}");
+    }
+
+    println!("\nLocal Subscription Proxies & Servers:");
+    let http = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    let hermes_ok = http
+        .get(format!("{DEFAULT_HERMES_PROXY_URL}/models"))
+        .send()
+        .await
+        .is_ok();
+    println!(
+        "  {} Hermes OAuth Proxy ({DEFAULT_HERMES_PROXY_URL}) : {}",
+        if hermes_ok { "✓" } else { "·" },
+        if hermes_ok {
+            "running"
+        } else {
+            "offline (start: hermes proxy start --provider nous)"
+        }
+    );
+    let ollama_ok = http
+        .get(format!("{DEFAULT_OLLAMA_BASE_URL}/models"))
+        .send()
+        .await
+        .is_ok();
+    println!(
+        "  {} Ollama Local       ({DEFAULT_OLLAMA_BASE_URL}) : {}",
+        if ollama_ok { "✓" } else { "·" },
+        if ollama_ok { "running" } else { "offline" }
+    );
+
+    println!("\nSubscription CLIs:");
+    for (preset, bin, hint) in [
+        ("claude-cli", "claude", "claude auth login"),
+        ("agy-cli", "agy", "agy auth login"),
+        ("hermes-cli", "hermes", "hermes portal"),
+    ] {
+        let installed = std::process::Command::new(bin)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        println!(
+            "  {} {preset:<12} (`{bin}`) : {}",
+            if installed { "✓" } else { "·" },
+            if installed {
+                "installed"
+            } else {
+                hint
+            }
+        );
+    }
+
+    println!("\nLocal Profiles:");
+    let catalog = profiles::load_profiles(profiles_file)?;
+    if catalog.profiles.is_empty() {
+        let default_path = profiles::default_profiles_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "~/.guardian/profiles.yml".to_string());
+        println!("  · none found (create `{default_path}` to enable `--use <profile>`)");
+    } else {
+        for (name, p) in &catalog.profiles {
+            let is_def = catalog.default_profile.as_deref() == Some(name.as_str());
+            let fb = p
+                .fallback_profile
+                .as_deref()
+                .map(|f| format!(" -> fallback: {f}"))
+                .unwrap_or_default();
+            println!(
+                "  {} {name:<14} provider={:<10} model={}{fb}",
+                if is_def { "★" } else { "•" },
+                p.provider,
+                p.model.as_deref().unwrap_or("<required>")
+            );
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct CliConfigOverrides {
     pub language: Option<String>,
@@ -371,7 +494,10 @@ pub struct ReviewExecutionParams {
     pub staged: bool,
     pub base: Option<String>,
     pub pr: Option<String>,
+    pub use_profile: Option<String>,
+    pub profiles_file: Option<PathBuf>,
     pub provider: Option<LlmProviderKind>,
+    pub fallback_provider: Option<LlmProviderKind>,
     pub base_url: String,
     pub model: Option<String>,
     pub fallback_model: Option<String>,
@@ -434,7 +560,10 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
         base,
         deep,
         pr,
+        use_profile,
+        profiles_file,
         provider,
+        fallback_provider,
         base_url,
         model,
         fallback_model,
@@ -464,7 +593,10 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
             staged,
             base,
             pr,
+            use_profile,
+            profiles_file,
             provider,
+            fallback_provider,
             base_url,
             model,
             fallback_model,
@@ -571,7 +703,10 @@ pub async fn execute_review_with_token(
         staged,
         base,
         pr,
+        use_profile,
+        profiles_file,
         provider,
+        fallback_provider,
         base_url,
         model,
         fallback_model,
@@ -590,12 +725,49 @@ pub async fn execute_review_with_token(
 
     let started = Instant::now();
 
-    let model_label = match (&model, &replay) {
+    // Resolve optional local provider profile (`--use <profile>` or `default_profile` when no explicit `--provider`/`--model` set).
+    let profile_catalog = profiles::load_profiles(profiles_file.as_deref())?;
+    let selected_profile = if use_profile.is_some() || (provider.is_none() && model.is_none()) {
+        profile_catalog.resolve(use_profile.as_deref())?
+    } else {
+        None
+    };
+
+    let eff_provider = match (provider, selected_profile) {
+        (Some(p), _) => Some(p),
+        (None, Some((_, prof))) => Some(prof.parsed_provider()?),
+        (None, None) => None,
+    };
+    let eff_base_url = if base_url.trim().trim_end_matches('/') == DEFAULT_OPENAI_BASE_URL {
+        selected_profile
+            .and_then(|(_, p)| p.base_url.clone())
+            .unwrap_or(base_url)
+    } else {
+        base_url
+    };
+    let eff_model = model.or_else(|| selected_profile.and_then(|(_, p)| p.model.clone()));
+    let eff_fallback_model =
+        fallback_model.or_else(|| selected_profile.and_then(|(_, p)| p.fallback_model.clone()));
+    let eff_secondary_model =
+        secondary_model.or_else(|| selected_profile.and_then(|(_, p)| p.secondary_model.clone()));
+    let eff_api_key_env = if api_key_env == "GUARDIAN_LLM_API_KEY" {
+        selected_profile
+            .and_then(|(_, p)| p.api_key_env.clone())
+            .unwrap_or(api_key_env)
+    } else {
+        api_key_env
+    };
+    let eff_allow_insecure = allow_insecure_http
+        || selected_profile
+            .and_then(|(_, p)| p.allow_insecure_http)
+            .unwrap_or(false);
+
+    let model_label = match (&eff_model, &replay) {
         (Some(m), _) => m.clone(),
         (None, Some(_)) => "replay".to_string(),
         (None, None) => {
             anyhow::bail!(
-                "ERR_MISSING_MODEL: pass --model (or GUARDIAN_LLM_MODEL) unless --replay is set"
+                "ERR_MISSING_MODEL: pass --model (or GUARDIAN_LLM_MODEL / --use <profile>) unless --replay is set"
             )
         }
     };
@@ -885,16 +1057,61 @@ pub async fn execute_review_with_token(
                 partial_warnings: Vec::new(),
             })
         } else {
-            let llm_client = build_llm_client(
-                provider,
-                &base_url,
+            let mut llm_client: LlmClient = build_llm_client(
+                eff_provider,
+                &eff_base_url,
                 model_label.clone(),
-                fallback_model.clone(),
-                &api_key_env,
-                allow_insecure_http,
+                eff_fallback_model.clone(),
+                &eff_api_key_env,
+                eff_allow_insecure,
                 timeout_secs,
             )?;
-            let secondary_client = secondary_model
+            if let Some((fb_name, fb_prof)) =
+                selected_profile.and_then(|(_, p)| profile_catalog.get_fallback(p))
+            {
+                let fb_provider = fb_prof.parsed_provider()?;
+                let fb_url = fb_prof
+                    .base_url
+                    .as_deref()
+                    .unwrap_or(DEFAULT_OPENAI_BASE_URL);
+                let fb_model = fb_prof
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| model_label.clone());
+                let fb_key_env = fb_prof
+                    .api_key_env
+                    .as_deref()
+                    .unwrap_or("GUARDIAN_LLM_API_KEY");
+                let fb_insecure = eff_allow_insecure || fb_prof.allow_insecure_http.unwrap_or(false);
+                if let Ok(fb_client) = build_llm_client(
+                    Some(fb_provider),
+                    fb_url,
+                    fb_model,
+                    fb_prof.fallback_model.clone(),
+                    fb_key_env,
+                    fb_insecure,
+                    timeout_secs,
+                ) {
+                    llm_client = llm_client.with_fallback(fb_client, fb_name.to_string());
+                }
+            } else if let Some(fb_prov) = fallback_provider {
+                let fb_model = eff_fallback_model
+                    .clone()
+                    .unwrap_or_else(|| model_label.clone());
+                if let Ok(fb_client) = build_llm_client(
+                    Some(fb_prov),
+                    DEFAULT_OPENAI_BASE_URL,
+                    fb_model,
+                    None,
+                    "GUARDIAN_LLM_API_KEY",
+                    eff_allow_insecure,
+                    timeout_secs,
+                ) {
+                    llm_client =
+                        llm_client.with_fallback(fb_client, fb_prov.as_str().to_string());
+                }
+            }
+            let secondary_client = eff_secondary_model
                 .as_deref()
                 .map(str::trim)
                 .filter(|m| !m.is_empty() && *m != model_label)

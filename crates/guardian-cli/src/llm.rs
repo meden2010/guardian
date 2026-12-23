@@ -659,11 +659,25 @@ pub struct AnthropicClient {
 }
 
 #[derive(Debug, Serialize)]
+struct AnthropicCacheControl<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicSystemBlock<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    text: &'a str,
+    cache_control: AnthropicCacheControl<'a>,
+}
+
+#[derive(Debug, Serialize)]
 struct AnthropicRequest<'a> {
     model: &'a str,
     max_tokens: u32,
     temperature: f32,
-    system: &'a str,
+    system: Vec<AnthropicSystemBlock<'a>>,
     messages: Vec<ChatMessage<'a>>,
 }
 
@@ -687,6 +701,10 @@ struct AnthropicUsage {
     input_tokens: u64,
     #[serde(default)]
     output_tokens: u64,
+    #[serde(default)]
+    cache_read_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
 }
 
 impl AnthropicClient {
@@ -753,7 +771,11 @@ impl AnthropicClient {
             model: model_name,
             max_tokens: 4096,
             temperature: 0.1,
-            system: system_prompt,
+            system: vec![AnthropicSystemBlock {
+                kind: "text",
+                text: system_prompt,
+                cache_control: AnthropicCacheControl { kind: "ephemeral" },
+            }],
             messages: vec![ChatMessage {
                 role: "user",
                 content: user_prompt,
@@ -787,9 +809,20 @@ impl AnthropicClient {
                     .join("\n");
                 let usage = parsed
                     .usage
-                    .map(|u| TokenUsage {
-                        prompt_tokens: u.input_tokens,
-                        completion_tokens: u.output_tokens,
+                    .map(|u| {
+                        if u.cache_read_input_tokens > 0 || u.cache_creation_input_tokens > 0 {
+                            tracing::debug!(
+                                cache_read = u.cache_read_input_tokens,
+                                cache_creation = u.cache_creation_input_tokens,
+                                "Anthropic prompt cache usage"
+                            );
+                        }
+                        TokenUsage {
+                            prompt_tokens: u.input_tokens
+                                + u.cache_read_input_tokens
+                                + u.cache_creation_input_tokens,
+                            completion_tokens: u.output_tokens,
+                        }
                     })
                     .unwrap_or_default();
                 return Ok((text, usage));
@@ -982,12 +1015,18 @@ fn extract_cli_json_payload(raw: &str) -> String {
     trimmed.to_string()
 }
 
-/// Unified LLM client abstraction across OpenAI-compatible, native Anthropic, and CLI subprocesses.
+/// Unified LLM client abstraction across OpenAI-compatible, native Anthropic, CLI subprocesses,
+/// and cross-provider fallback wrappers.
 #[derive(Debug, Clone)]
 pub enum LlmClient {
     OpenAiCompat(OpenAiCompatibleClient),
     Anthropic(AnthropicClient),
     CliSubprocess(CliSubprocessClient),
+    WithFallback {
+        primary: Box<LlmClient>,
+        fallback: Box<LlmClient>,
+        fallback_label: String,
+    },
 }
 
 impl From<OpenAiCompatibleClient> for LlmClient {
@@ -997,11 +1036,28 @@ impl From<OpenAiCompatibleClient> for LlmClient {
 }
 
 impl LlmClient {
+    pub fn with_fallback(self, fallback: LlmClient, fallback_label: String) -> Self {
+        Self::WithFallback {
+            primary: Box::new(self),
+            fallback: Box::new(fallback),
+            fallback_label,
+        }
+    }
+
     pub fn with_model(&self, model: String) -> Self {
         match self {
             Self::OpenAiCompat(c) => Self::OpenAiCompat(c.with_model(model)),
             Self::Anthropic(c) => Self::Anthropic(c.with_model(model)),
             Self::CliSubprocess(c) => Self::CliSubprocess(c.with_model(model)),
+            Self::WithFallback {
+                primary,
+                fallback,
+                fallback_label,
+            } => Self::WithFallback {
+                primary: Box::new(primary.with_model(model)),
+                fallback: fallback.clone(),
+                fallback_label: fallback_label.clone(),
+            },
         }
     }
 
@@ -1010,6 +1066,7 @@ impl LlmClient {
             Self::OpenAiCompat(c) => c.is_local_endpoint(),
             Self::Anthropic(_) => false,
             Self::CliSubprocess(_) => true,
+            Self::WithFallback { primary, .. } => primary.is_local_endpoint(),
         }
     }
 
@@ -1018,6 +1075,7 @@ impl LlmClient {
             Self::OpenAiCompat(c) => c.check_models_endpoint().await,
             Self::Anthropic(_) => Ok(()),
             Self::CliSubprocess(c) => c.check_binary(),
+            Self::WithFallback { primary, .. } => Box::pin(primary.check_models_endpoint()).await,
         }
     }
 
@@ -1030,6 +1088,21 @@ impl LlmClient {
             Self::OpenAiCompat(c) => c.chat_json(system_prompt, user_prompt).await,
             Self::Anthropic(c) => c.chat_json(system_prompt, user_prompt).await,
             Self::CliSubprocess(c) => c.chat_json(system_prompt, user_prompt).await,
+            Self::WithFallback {
+                primary,
+                fallback,
+                fallback_label,
+            } => match Box::pin(primary.chat_json(system_prompt, user_prompt)).await {
+                Ok(res) => Ok(res),
+                Err(primary_err) => {
+                    tracing::warn!(
+                        fallback = %fallback_label,
+                        error = %primary_err,
+                        "Primary provider failed in chat_json; falling back to secondary provider"
+                    );
+                    Box::pin(fallback.chat_json(system_prompt, user_prompt)).await
+                }
+            },
         }
     }
 
@@ -1038,6 +1111,25 @@ impl LlmClient {
             Self::OpenAiCompat(c) => c.review(system_prompt, user_prompt).await,
             Self::Anthropic(c) => c.review(system_prompt, user_prompt).await,
             Self::CliSubprocess(c) => c.review(system_prompt, user_prompt).await,
+            Self::WithFallback {
+                primary,
+                fallback,
+                fallback_label,
+            } => match Box::pin(primary.review(system_prompt, user_prompt)).await {
+                Ok(stats) => Ok(stats),
+                Err(primary_err) => {
+                    tracing::warn!(
+                        fallback = %fallback_label,
+                        error = %primary_err,
+                        "Primary provider failed; falling back to secondary provider"
+                    );
+                    let mut stats = Box::pin(fallback.review(system_prompt, user_prompt)).await?;
+                    stats.warnings.push(format!(
+                        "Primary provider failed ({primary_err}); fell back to `{fallback_label}`"
+                    ));
+                    Ok(stats)
+                }
+            },
         }
     }
 }
@@ -1292,5 +1384,64 @@ mod tests {
 
         let raw = r#"{"findings": []}"#;
         assert_eq!(extract_cli_json_payload(raw), raw);
+    }
+
+    #[tokio::test]
+    async fn cross_provider_fallback_recovers_and_records_warning() {
+        let primary_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("quota exceeded"))
+            .mount(&primary_srv)
+            .await;
+
+        let fallback_srv = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{"message": {"content": "{\"findings\": []}"}}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 5}
+            })))
+            .mount(&fallback_srv)
+            .await;
+
+        let primary = LlmClient::from(
+            OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+                base_url: format!("{}/v1", primary_srv.uri()),
+                model: "qwen/qwen4-35b-a3b".to_string(),
+                fallback_model: None,
+                api_key: None,
+                allow_insecure_http: true,
+                timeout_secs: 5,
+            })
+            .expect("primary"),
+        );
+        let fallback = LlmClient::from(
+            OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+                base_url: format!("{}/v1", fallback_srv.uri()),
+                model: "qwen2.5-coder:7b".to_string(),
+                fallback_model: None,
+                api_key: None,
+                allow_insecure_http: true,
+                timeout_secs: 5,
+            })
+            .expect("fallback"),
+        );
+
+        let wrapped = primary.with_fallback(fallback, "ollama".to_string());
+        let stats = wrapped
+            .review("sys", "usr")
+            .await
+            .expect("fallback should succeed");
+        assert!(stats.output.findings.is_empty());
+        assert_eq!(stats.usage.prompt_tokens, 25);
+        assert!(
+            stats
+                .warnings
+                .iter()
+                .any(|w| w.contains("fell back to `ollama`")),
+            "expected fallback warning, got {:?}",
+            stats.warnings
+        );
     }
 }
