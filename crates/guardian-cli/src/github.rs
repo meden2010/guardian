@@ -259,7 +259,7 @@ impl GitHubClient {
             bail!("ERR_MISSING_GITHUB_TOKEN: GITHUB_TOKEN is empty");
         }
         let http = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(60))
             .build()
             .context("failed to build GitHub HTTP client")?;
         Ok(Self {
@@ -313,10 +313,88 @@ impl GitHubClient {
             .await
             .context("ERR_GITHUB_NETWORK: failed fetching PR diff")?;
 
+        if resp.status() == StatusCode::NOT_ACCEPTABLE
+            || resp.status() == StatusCode::PAYLOAD_TOO_LARGE
+        {
+            tracing::warn!(
+                status = %resp.status(),
+                "PR diff exceeded GitHub single-diff endpoint limit; falling back to paginated /files API"
+            );
+            return self.fetch_pr_diff_paginated(pr).await;
+        }
         if !resp.status().is_success() {
             bail!("ERR_GITHUB_DIFF_HTTP: HTTP {}", resp.status());
         }
         resp.text().await.context("failed reading PR diff text")
+    }
+
+    /// Fallback for large PRs (>20k lines / >300 files) where GitHub's `.diff` endpoint returns
+    /// HTTP 406 Not Acceptable: paginates `/pulls/{number}/files` and reconstructs a unified diff.
+    async fn fetch_pr_diff_paginated(&self, pr: &PrRef) -> Result<String> {
+        #[derive(Deserialize)]
+        struct PaginatedPrFile {
+            filename: String,
+            #[serde(default)]
+            previous_filename: Option<String>,
+            #[serde(default)]
+            status: String,
+            #[serde(default)]
+            patch: Option<String>,
+        }
+
+        let mut unified = String::new();
+        for page in 1..=30u32 {
+            let url = format!(
+                "{}/repos/{}/{}/pulls/{}/files?per_page=100&page={}",
+                self.api_base, pr.owner, pr.repo, pr.number, page
+            );
+            let resp = self
+                .http
+                .get(&url)
+                .header(USER_AGENT, "guardian-pr-reviewer")
+                .header(ACCEPT, "application/vnd.github+json")
+                .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                .send()
+                .await
+                .context("ERR_GITHUB_NETWORK: failed fetching paginated PR files")?;
+
+            if !resp.status().is_success() {
+                bail!("ERR_GITHUB_DIFF_HTTP: paginated /files returned HTTP {}", resp.status());
+            }
+
+            let files: Vec<PaginatedPrFile> = resp
+                .json()
+                .await
+                .context("failed parsing paginated PR files JSON")?;
+            let count = files.len();
+            for f in files {
+                let Some(patch) = f.patch else {
+                    continue;
+                };
+                if patch.trim().is_empty() {
+                    continue;
+                }
+                let old_path = f.previous_filename.as_deref().unwrap_or(&f.filename);
+                let a_header = if f.status == "added" {
+                    "/dev/null".to_string()
+                } else {
+                    format!("a/{old_path}")
+                };
+                let b_header = if f.status == "removed" {
+                    "/dev/null".to_string()
+                } else {
+                    format!("b/{}", f.filename)
+                };
+                unified.push_str(&format!(
+                    "diff --git a/{old_path} b/{}\n--- {a_header}\n+++ {b_header}\n{patch}\n",
+                    f.filename
+                ));
+            }
+            if count < 100 {
+                break;
+            }
+        }
+        Ok(unified)
     }
 
     /// Passively fetches raw file contents at `git_ref` via GitHub Contents API (no checkout).
