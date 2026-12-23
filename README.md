@@ -20,7 +20,7 @@
   <img src="assets/guardian-processing.svg" alt="Guardian knight slicing incoming bugs" width="336" height="120" />
 </p>
 
-## Why Guardian (`v1.3.5`)?
+## Why Guardian (`v1.3.8`)?
 
 Most AI PR reviewers flood pull requests with style nitpicks, hallucinated line numbers, and repeated comments on every push. Guardian combines **Elephant–Goldfish orchestration** with a **deterministic 7-stage noise funnel** in Rust:
 
@@ -116,14 +116,28 @@ jobs:
 - **No automatic commits** — Guardian posts `COMMENT` reviews and safe 1-click ```` ```suggestion ```` blocks for humans to approve.
 - **No untrusted code execution** — never requires `actions/checkout` on PR heads; `.guardian.yml` is always read from `base_sha`.
 
-## CLI Commands
+## CLI Commands & Provider Presets (`--provider`)
+
+Guardian supports `--provider` (`GUARDIAN_LLM_PROVIDER`) presets across OpenAI-compatible APIs, native Anthropic `/v1/messages`, and local subscription CLIs:
+
+- **API / Cloud presets:** `openai`, `anthropic` (`ANTHROPIC_API_KEY`), `nous` (`NOUS_API_KEY` or Hermes OAuth proxy), `xai` (`XAI_API_KEY` or Hermes OAuth proxy), `openrouter`, `gemini`, `ollama`
+- **Subscription CLI adapters:** `claude-cli` (`claude -p`), `agy-cli` (`agy`), `hermes-cli` (`hermes`), or `hermes` (Hermes OAuth proxy at `127.0.0.1:8645`)
 
 ```bash
-guardian review --staged --base-url http://127.0.0.1:11434/v1 --model qwen2.5-coder:7b --allow-insecure-http
-guardian serve
+# Local staged review with Nous Portal (via `hermes proxy start --provider nous` or NOUS_API_KEY)
+guardian review --provider nous --model qwen/qwen4-35b-a3b --staged
+
+# Local review with Anthropic API or Claude Code subscription CLI
+guardian review --provider anthropic --model claude-sonnet-4-5 --staged
+guardian review --provider claude-cli --model sonnet --staged
+
+# Self-hosted GitHub App webhook server (supports `--deep`, `/guardian review` comments, and concurrency limits)
+guardian serve --provider nous --model qwen/qwen4-35b-a3b --deep \
+  --app-id 123456 --app-private-key-file ./guardian-rev.pem --webhook-secret "$GUARDIAN_WEBHOOK_SECRET"
+
 guardian learn --pr owner/repo#123 --out .guardian/skills/learned.md
 guardian validate .guardian.yml
-guardian doctor --base-url https://api.openai.com/v1 --model gpt-4o-mini --check-network
+guardian doctor --provider nous --check-network
 guardian eval --offline
 ```
 

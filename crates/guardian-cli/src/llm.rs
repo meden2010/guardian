@@ -16,6 +16,7 @@ pub const DEFAULT_NOUS_BASE_URL: &str = "https://inference-api.nousresearch.com/
 pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
 pub const DEFAULT_GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta/openai";
+pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 pub const DEFAULT_HERMES_PROXY_URL: &str = "http://127.0.0.1:8645/v1";
 
 /// Supported LLM / subscription provider presets.
@@ -28,6 +29,10 @@ pub enum LlmProviderKind {
     Hermes,
     Openrouter,
     Gemini,
+    Anthropic,
+    ClaudeCli,
+    AgyCli,
+    HermesCli,
 }
 
 impl LlmProviderKind {
@@ -40,6 +45,10 @@ impl LlmProviderKind {
             Self::Hermes => "hermes",
             Self::Openrouter => "openrouter",
             Self::Gemini => "gemini",
+            Self::Anthropic => "anthropic",
+            Self::ClaudeCli => "claude-cli",
+            Self::AgyCli => "agy-cli",
+            Self::HermesCli => "hermes-cli",
         }
     }
 }
@@ -194,6 +203,36 @@ pub fn resolve_provider(
             },
             api_key: env_key.or_else(|| read_env_nonempty("GEMINI_API_KEY")),
             source_label: "Google Gemini (OpenAI-compat)".to_string(),
+        }),
+        Some(LlmProviderKind::Anthropic) => {
+            let key = env_key.or_else(|| read_env_nonempty("ANTHROPIC_API_KEY"));
+            if key.is_none() {
+                bail!("ERR_ANTHROPIC_AUTH: ANTHROPIC_API_KEY is not set");
+            }
+            Ok(ResolvedProvider {
+                base_url: if is_default_url {
+                    DEFAULT_ANTHROPIC_BASE_URL.to_string()
+                } else {
+                    trimmed_url.to_string()
+                },
+                api_key: key,
+                source_label: "Anthropic Messages API".to_string(),
+            })
+        }
+        Some(LlmProviderKind::ClaudeCli) => Ok(ResolvedProvider {
+            base_url: "cli://claude".to_string(),
+            api_key: None,
+            source_label: "Claude Code CLI (subscription)".to_string(),
+        }),
+        Some(LlmProviderKind::AgyCli) => Ok(ResolvedProvider {
+            base_url: "cli://agy".to_string(),
+            api_key: None,
+            source_label: "Antigravity CLI (subscription)".to_string(),
+        }),
+        Some(LlmProviderKind::HermesCli) => Ok(ResolvedProvider {
+            base_url: "cli://hermes".to_string(),
+            api_key: None,
+            source_label: "Hermes CLI (subscription)".to_string(),
         }),
     }
 }
@@ -609,6 +648,447 @@ impl OpenAiCompatibleClient {
     }
 }
 
+/// Native Anthropic Messages API client (`/v1/messages`).
+#[derive(Debug, Clone)]
+pub struct AnthropicClient {
+    http: Client,
+    base_url: String,
+    model: String,
+    fallback_model: Option<String>,
+    api_key: String,
+}
+
+#[derive(Debug, Serialize)]
+struct AnthropicRequest<'a> {
+    model: &'a str,
+    max_tokens: u32,
+    temperature: f32,
+    system: &'a str,
+    messages: Vec<ChatMessage<'a>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicResponse {
+    #[serde(default)]
+    content: Vec<AnthropicContentBlock>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicContentBlock {
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+impl AnthropicClient {
+    pub fn new(
+        base_url: String,
+        model: String,
+        fallback_model: Option<String>,
+        api_key: String,
+        timeout_secs: u64,
+    ) -> Result<Self> {
+        let base_url = validate_base_url(&base_url, false)?;
+        if model.trim().is_empty() {
+            bail!("ERR_MISSING_MODEL: Anthropic model name is required");
+        }
+        if api_key.trim().is_empty() {
+            bail!("ERR_ANTHROPIC_AUTH: ANTHROPIC_API_KEY is empty");
+        }
+        let http = Client::builder()
+            .timeout(Duration::from_secs(timeout_secs.max(5)))
+            .build()
+            .context("failed to build Anthropic HTTP client")?;
+        Ok(Self {
+            http,
+            base_url,
+            model,
+            fallback_model,
+            api_key,
+        })
+    }
+
+    pub fn with_model(&self, model: String) -> Self {
+        let mut cloned = self.clone();
+        cloned.model = model;
+        cloned
+    }
+
+    pub async fn chat_json(&self, system_prompt: &str, user_prompt: &str) -> Result<(String, TokenUsage)> {
+        match self.send_messages(&self.model, system_prompt, user_prompt).await {
+            Ok(res) => Ok(res),
+            Err(primary_err) => {
+                if let Some(fb) = self
+                    .fallback_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && *m != self.model)
+                {
+                    tracing::warn!(primary = %self.model, fallback = %fb, error = %primary_err, "Anthropic primary model failed; falling back");
+                    self.send_messages(fb, system_prompt, user_prompt).await
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
+    }
+
+    async fn send_messages(
+        &self,
+        model_name: &str,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<(String, TokenUsage)> {
+        let url = format!("{}/messages", self.base_url);
+        let body = AnthropicRequest {
+            model: model_name,
+            max_tokens: 4096,
+            temperature: 0.1,
+            system: system_prompt,
+            messages: vec![ChatMessage {
+                role: "user",
+                content: user_prompt,
+            }],
+        };
+
+        let mut attempt = 0u32;
+        let max_retries = 3u32;
+        loop {
+            let resp = self
+                .http
+                .post(&url)
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", "2023-06-01")
+                .json(&body)
+                .send()
+                .await
+                .context("ERR_LLM_NETWORK: failed sending Anthropic /messages request")?;
+
+            let status = resp.status();
+            if status.is_success() {
+                let parsed: AnthropicResponse = resp
+                    .json()
+                    .await
+                    .context("ERR_LLM_ENVELOPE: invalid Anthropic response JSON")?;
+                let text = parsed
+                    .content
+                    .into_iter()
+                    .map(|b| b.text)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let usage = parsed
+                    .usage
+                    .map(|u| TokenUsage {
+                        prompt_tokens: u.input_tokens,
+                        completion_tokens: u.output_tokens,
+                    })
+                    .unwrap_or_default();
+                return Ok((text, usage));
+            }
+
+            let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
+            if retryable && attempt < max_retries {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(400 * (1u64 << attempt))).await;
+                continue;
+            }
+            let err_body = resp.text().await.unwrap_or_default();
+            let snippet: String = err_body.trim().chars().take(240).collect();
+            bail!("ERR_LLM_HTTP: Anthropic returned HTTP {status}: {snippet}");
+        }
+    }
+
+    pub async fn review(&self, system_prompt: &str, user_prompt: &str) -> Result<LlmCallStats> {
+        let (first_text, mut usage) = self.chat_json(system_prompt, user_prompt).await?;
+        match parse_llm_output(&first_text) {
+            Ok(output) => Ok(LlmCallStats {
+                output,
+                usage,
+                calls: 1,
+                warnings: Vec::new(),
+            }),
+            Err(first_err) => {
+                let repair_prompt = format!(
+                    "{user_prompt}\n\nYour previous response was not valid JSON ({first_err}). Return ONLY valid JSON matching `{{\"findings\": [...]}}`."
+                );
+                let (second_text, retry_usage) = self.chat_json(system_prompt, &repair_prompt).await?;
+                usage.prompt_tokens += retry_usage.prompt_tokens;
+                usage.completion_tokens += retry_usage.completion_tokens;
+                let output = parse_llm_output(&second_text)
+                    .context("ERR_LLM_MALFORMED_JSON: Anthropic retry also returned invalid JSON")?;
+                Ok(LlmCallStats {
+                    output,
+                    usage,
+                    calls: 2,
+                    warnings: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
+/// Subscription-backed CLI subprocess adapter (`claude`, `agy`, `hermes`).
+#[derive(Debug, Clone)]
+pub struct CliSubprocessClient {
+    command: String,
+    model: String,
+    timeout_secs: u64,
+}
+
+impl CliSubprocessClient {
+    pub fn new(command: String, model: String, timeout_secs: u64) -> Self {
+        Self {
+            command,
+            model,
+            timeout_secs,
+        }
+    }
+
+    pub fn with_model(&self, model: String) -> Self {
+        Self {
+            command: self.command.clone(),
+            model,
+            timeout_secs: self.timeout_secs,
+        }
+    }
+
+    pub fn check_binary(&self) -> Result<()> {
+        let ok = std::process::Command::new(&self.command)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if !ok {
+            bail!(
+                "ERR_CLI_PROVIDER: `{}` binary not found or failed `--version`",
+                self.command
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn chat_json(&self, system_prompt: &str, user_prompt: &str) -> Result<(String, TokenUsage)> {
+        use tokio::io::AsyncWriteExt;
+
+        let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
+        let mut cmd = tokio::process::Command::new(&self.command);
+        match self.command.as_str() {
+            "claude" => {
+                cmd.args(["-p", "--output-format", "json"]);
+                if !self.model.trim().is_empty() && self.model != "default" {
+                    cmd.args(["--model", &self.model]);
+                }
+            }
+            "hermes" => {
+                if !self.model.trim().is_empty() && self.model != "default" {
+                    cmd.args(["-m", &self.model]);
+                }
+                cmd.args(["-z", &full_prompt]);
+            }
+            _ => {
+                if !self.model.trim().is_empty() && self.model != "default" {
+                    cmd.args(["--model", &self.model]);
+                }
+            }
+        }
+
+        cmd.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("ERR_CLI_PROVIDER: failed spawning `{}`", self.command))?;
+
+        if self.command != "hermes" {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(full_prompt.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        }
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(self.timeout_secs.max(10)),
+            child.wait_with_output(),
+        )
+        .await
+        .with_context(|| format!("ERR_CLI_TIMEOUT: `{}` timed out", self.command))??;
+
+        if !output.status.success() {
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            let snippet: String = err_text.trim().chars().take(240).collect();
+            bail!(
+                "ERR_CLI_PROVIDER: `{}` exited with {}: {}",
+                self.command,
+                output.status,
+                snippet
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let extracted = extract_cli_json_payload(&stdout);
+        let usage = TokenUsage {
+            prompt_tokens: (full_prompt.chars().count() as u64) / 4,
+            completion_tokens: (extracted.chars().count() as u64) / 4,
+        };
+        Ok((extracted, usage))
+    }
+
+    pub async fn review(&self, system_prompt: &str, user_prompt: &str) -> Result<LlmCallStats> {
+        let (first_text, mut usage) = self.chat_json(system_prompt, user_prompt).await?;
+        match parse_llm_output(&first_text) {
+            Ok(output) => Ok(LlmCallStats {
+                output,
+                usage,
+                calls: 1,
+                warnings: Vec::new(),
+            }),
+            Err(first_err) => {
+                let repair_prompt = format!(
+                    "{user_prompt}\n\nYour previous response was not valid JSON ({first_err}). Return ONLY valid JSON matching `{{\"findings\": [...]}}`."
+                );
+                let (second_text, retry_usage) = self.chat_json(system_prompt, &repair_prompt).await?;
+                usage.prompt_tokens += retry_usage.prompt_tokens;
+                usage.completion_tokens += retry_usage.completion_tokens;
+                let output = parse_llm_output(&second_text)
+                    .context("ERR_LLM_MALFORMED_JSON: CLI provider retry also returned invalid JSON")?;
+                Ok(LlmCallStats {
+                    output,
+                    usage,
+                    calls: 2,
+                    warnings: Vec::new(),
+                })
+            }
+        }
+    }
+}
+
+fn extract_cli_json_payload(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(res) = val.get("result").and_then(|v| v.as_str()) {
+            return res.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Unified LLM client abstraction across OpenAI-compatible, native Anthropic, and CLI subprocesses.
+#[derive(Debug, Clone)]
+pub enum LlmClient {
+    OpenAiCompat(OpenAiCompatibleClient),
+    Anthropic(AnthropicClient),
+    CliSubprocess(CliSubprocessClient),
+}
+
+impl From<OpenAiCompatibleClient> for LlmClient {
+    fn from(c: OpenAiCompatibleClient) -> Self {
+        Self::OpenAiCompat(c)
+    }
+}
+
+impl LlmClient {
+    pub fn with_model(&self, model: String) -> Self {
+        match self {
+            Self::OpenAiCompat(c) => Self::OpenAiCompat(c.with_model(model)),
+            Self::Anthropic(c) => Self::Anthropic(c.with_model(model)),
+            Self::CliSubprocess(c) => Self::CliSubprocess(c.with_model(model)),
+        }
+    }
+
+    pub fn is_local_endpoint(&self) -> bool {
+        match self {
+            Self::OpenAiCompat(c) => c.is_local_endpoint(),
+            Self::Anthropic(_) => false,
+            Self::CliSubprocess(_) => true,
+        }
+    }
+
+    pub async fn check_models_endpoint(&self) -> Result<()> {
+        match self {
+            Self::OpenAiCompat(c) => c.check_models_endpoint().await,
+            Self::Anthropic(_) => Ok(()),
+            Self::CliSubprocess(c) => c.check_binary(),
+        }
+    }
+
+    pub async fn chat_json(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<(String, TokenUsage)> {
+        match self {
+            Self::OpenAiCompat(c) => c.chat_json(system_prompt, user_prompt).await,
+            Self::Anthropic(c) => c.chat_json(system_prompt, user_prompt).await,
+            Self::CliSubprocess(c) => c.chat_json(system_prompt, user_prompt).await,
+        }
+    }
+
+    pub async fn review(&self, system_prompt: &str, user_prompt: &str) -> Result<LlmCallStats> {
+        match self {
+            Self::OpenAiCompat(c) => c.review(system_prompt, user_prompt).await,
+            Self::Anthropic(c) => c.review(system_prompt, user_prompt).await,
+            Self::CliSubprocess(c) => c.review(system_prompt, user_prompt).await,
+        }
+    }
+}
+
+/// Builds the appropriate `LlmClient` backend from CLI/provider settings.
+pub fn build_llm_client(
+    provider: Option<LlmProviderKind>,
+    base_url: &str,
+    model: String,
+    fallback_model: Option<String>,
+    api_key_env: &str,
+    allow_insecure_http: bool,
+    timeout_secs: u64,
+) -> Result<LlmClient> {
+    let resolved = resolve_provider(provider, base_url, api_key_env)?;
+    match provider {
+        Some(LlmProviderKind::Anthropic) => Ok(LlmClient::Anthropic(AnthropicClient::new(
+            resolved.base_url,
+            model,
+            fallback_model,
+            resolved.api_key.unwrap_or_default(),
+            timeout_secs,
+        )?)),
+        Some(LlmProviderKind::ClaudeCli) => Ok(LlmClient::CliSubprocess(CliSubprocessClient::new(
+            "claude".to_string(),
+            model,
+            timeout_secs,
+        ))),
+        Some(LlmProviderKind::AgyCli) => Ok(LlmClient::CliSubprocess(CliSubprocessClient::new(
+            "agy".to_string(),
+            model,
+            timeout_secs,
+        ))),
+        Some(LlmProviderKind::HermesCli) => Ok(LlmClient::CliSubprocess(CliSubprocessClient::new(
+            "hermes".to_string(),
+            model,
+            timeout_secs,
+        ))),
+        _ => Ok(LlmClient::OpenAiCompat(OpenAiCompatibleClient::new(
+            OpenAiCompatibleConfig {
+                base_url: resolved.base_url,
+                model,
+                fallback_model,
+                api_key: resolved.api_key,
+                allow_insecure_http,
+                timeout_secs,
+            },
+        )?)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -766,5 +1246,51 @@ mod tests {
         )
         .expect("custom nous url");
         assert_eq!(custom.base_url, "https://custom-nous.example.com/v1");
+
+        let claude_cli = resolve_provider(
+            Some(LlmProviderKind::ClaudeCli),
+            DEFAULT_OPENAI_BASE_URL,
+            "GUARDIAN_LLM_API_KEY",
+        )
+        .expect("claude-cli preset");
+        assert_eq!(claude_cli.base_url, "cli://claude");
+    }
+
+    #[tokio::test]
+    async fn anthropic_client_sends_messages_and_parses_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "{\"findings\": []}"}],
+                "usage": {"input_tokens": 42, "output_tokens": 7}
+            })))
+            .mount(&server)
+            .await;
+
+        // `AnthropicClient::new` enforces HTTPS unless localhost; mock server uses 127.0.0.1.
+        let client = AnthropicClient {
+            http: Client::new(),
+            base_url: format!("{}/v1", server.uri()),
+            model: "claude-sonnet-4-5".to_string(),
+            fallback_model: None,
+            api_key: "sk-ant-test".to_string(),
+        };
+        let stats = client
+            .review("sys", "usr")
+            .await
+            .expect("anthropic review");
+        assert!(stats.output.findings.is_empty());
+        assert_eq!(stats.usage.prompt_tokens, 42);
+        assert_eq!(stats.usage.completion_tokens, 7);
+    }
+
+    #[test]
+    fn extracts_cli_json_from_claude_envelope_and_raw_text() {
+        let envelope = r#"{"type":"result","result":"{\"findings\": []}"}"#;
+        assert_eq!(extract_cli_json_payload(envelope), r#"{"findings": []}"#);
+
+        let raw = r#"{"findings": []}"#;
+        assert_eq!(extract_cli_json_payload(raw), raw);
     }
 }

@@ -10,7 +10,7 @@ use guardian_core::types::{ChallengerNote, ChallengerVerdict};
 use serde::Deserialize;
 
 use crate::github::ExternalBotComment;
-use crate::llm::{OpenAiCompatibleClient, TokenUsage};
+use crate::llm::{LlmClient, TokenUsage};
 
 #[derive(Debug, Deserialize)]
 struct ChallengerResponse {
@@ -28,7 +28,7 @@ struct ChallengerItem {
 
 /// Validates up to 8 external bot comments against the PR diff and optional AST context.
 pub async fn validate_external_bot_comments(
-    client: &OpenAiCompatibleClient,
+    client: &LlmClient,
     comments: &[ExternalBotComment],
     annotated_diff: &str,
     file_context: Option<&str>,
@@ -125,7 +125,7 @@ pub async fn validate_external_bot_comments(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::OpenAiCompatibleConfig;
+    use crate::llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -148,15 +148,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            base_url: format!("{}/v1", server.uri()),
-            model: "test-model".to_string(),
-            fallback_model: None,
-            api_key: None,
-            allow_insecure_http: true,
-            timeout_secs: 10,
-        })
-        .expect("client");
+        let client = LlmClient::from(
+            OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+                base_url: format!("{}/v1", server.uri()),
+                model: "test-model".to_string(),
+                fallback_model: None,
+                api_key: None,
+                allow_insecure_http: true,
+                timeout_secs: 10,
+            })
+            .expect("client"),
+        );
 
         let comments = vec![
             ExternalBotComment {

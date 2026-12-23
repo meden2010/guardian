@@ -16,7 +16,7 @@ use guardian_core::types::{
     FindingCategory, LlmFinding, LlmReviewOutput, PrCollision, PrMetadata, ReviewConfig,
 };
 
-use crate::llm::{OpenAiCompatibleClient, TokenUsage};
+use crate::llm::{LlmClient, TokenUsage};
 
 const MAX_BATCH_CHARS: usize = 4_500;
 const MAX_BATCH_HARD_CHARS: usize = 18_000;
@@ -33,7 +33,7 @@ pub struct OrchestratorInput<'a> {
     pub config: &'a ReviewConfig,
     /// Optional separate client/model for Subagent 2 (Security, Concurrency & Contracts).
     /// When set, subagents run sequentially to avoid GPU VRAM contention on local Ollama servers.
-    pub secondary_client: Option<&'a OpenAiCompatibleClient>,
+    pub secondary_client: Option<&'a LlmClient>,
     /// Optional Critic pass (disabled by default to preserve recall on smaller 7B models).
     pub use_critic: bool,
 }
@@ -245,7 +245,7 @@ fn is_test_path(path: &str) -> bool {
 
 /// Runs either a single-pass review (`config.deep == false`) or Elephant–Goldfish subagents.
 pub async fn run_orchestrated_review(
-    client: &OpenAiCompatibleClient,
+    client: &LlmClient,
     input: &OrchestratorInput<'_>,
 ) -> Result<OrchestratorOutput> {
     if !input.config.deep {
@@ -511,7 +511,7 @@ pub async fn run_orchestrated_review(
 
 /// Critic subagent: reviews candidate findings against the diff & AST context and drops false positives.
 async fn run_critic_pass(
-    client: &OpenAiCompatibleClient,
+    client: &LlmClient,
     candidates: &[LlmFinding],
     annotated_diff: &str,
     file_context: Option<&str>,
@@ -637,7 +637,7 @@ fn merge_elephant_context(elephant_map: &str, file_context: Option<&str>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::OpenAiCompatibleConfig;
+    use crate::llm::{OpenAiCompatibleClient, OpenAiCompatibleConfig};
     use guardian_core::diff::parse_unified_diff;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -658,7 +658,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+        let client = LlmClient::from(OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
             base_url: format!("{}/v1", server.uri()),
             model: "test-model".to_string(),
             fallback_model: None,
@@ -666,7 +666,7 @@ mod tests {
             allow_insecure_http: true,
             timeout_secs: 10,
         })
-        .expect("client");
+        .expect("client"));
 
         let cfg = ReviewConfig {
             deep: true,

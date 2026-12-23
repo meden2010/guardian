@@ -25,7 +25,7 @@ use guardian_core::types::{
     ReviewUsageMetrics, Severity,
 };
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
-use llm::{resolve_provider, LlmProviderKind, OpenAiCompatibleClient, OpenAiCompatibleConfig, TokenUsage};
+use llm::{build_llm_client, resolve_provider, LlmProviderKind, TokenUsage};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -271,7 +271,11 @@ async fn run_doctor(
     check_network: bool,
 ) -> Result<()> {
     let resolved = resolve_provider(provider, base_url, api_key_env)?;
-    let validated_url = llm::validate_base_url(&resolved.base_url, allow_insecure_http)?;
+    let validated_url = if resolved.base_url.starts_with("cli://") {
+        resolved.base_url.clone()
+    } else {
+        llm::validate_base_url(&resolved.base_url, allow_insecure_http)?
+    };
     let has_llm_key = resolved.api_key.is_some();
     let has_gh_token = std::env::var("GITHUB_TOKEN")
         .map(|v| !v.trim().is_empty())
@@ -302,14 +306,15 @@ async fn run_doctor(
     );
 
     if check_network {
-        let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            base_url: validated_url,
-            model: model.unwrap_or("doctor-probe").to_string(),
-            fallback_model: None,
-            api_key: resolved.api_key,
+        let client = build_llm_client(
+            provider,
+            base_url,
+            model.unwrap_or("doctor-probe").to_string(),
+            None,
+            api_key_env,
             allow_insecure_http,
-            timeout_secs: 15,
-        })?;
+            15,
+        )?;
         client.check_models_endpoint().await?;
         println!("  LLM /models    : reachable (OK)");
     }
@@ -521,15 +526,15 @@ pub async fn execute_challenger_with_token(params: ReviewExecutionParams) -> Res
         .or(params.model.as_deref())
         .ok_or_else(|| anyhow::anyhow!("ERR_MISSING_MODEL: pass --model"))?
         .to_string();
-    let resolved = resolve_provider(params.provider, &params.base_url, &params.api_key_env)?;
-    let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-        base_url: resolved.base_url,
+    let client = build_llm_client(
+        params.provider,
+        &params.base_url,
         model,
-        fallback_model: params.fallback_model,
-        api_key: resolved.api_key,
-        allow_insecure_http: params.allow_insecure_http,
-        timeout_secs: params.timeout_secs,
-    })?;
+        params.fallback_model,
+        &params.api_key_env,
+        params.allow_insecure_http,
+        params.timeout_secs,
+    )?;
 
     let (notes, _usage) = challenger::validate_external_bot_comments(
         &client,
@@ -880,15 +885,15 @@ pub async fn execute_review_with_token(
                 partial_warnings: Vec::new(),
             })
         } else {
-            let resolved = resolve_provider(provider, &base_url, &api_key_env)?;
-            let llm_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-                base_url: resolved.base_url,
-                model: model_label.clone(),
-                fallback_model: fallback_model.clone(),
-                api_key: resolved.api_key,
+            let llm_client = build_llm_client(
+                provider,
+                &base_url,
+                model_label.clone(),
+                fallback_model.clone(),
+                &api_key_env,
                 allow_insecure_http,
                 timeout_secs,
-            })?;
+            )?;
             let secondary_client = secondary_model
                 .as_deref()
                 .map(str::trim)

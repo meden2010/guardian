@@ -12,7 +12,7 @@ use guardian_core::types::{LlmReviewOutput, PrMetadata, ReviewConfig, Severity, 
 use guardian_core::{finalize_review, prepare_review_with_context, PreparedDiff};
 use serde::{Deserialize, Serialize};
 
-use crate::llm::{resolve_provider, LlmProviderKind, OpenAiCompatibleClient, OpenAiCompatibleConfig};
+use crate::llm::{build_llm_client, LlmProviderKind};
 use crate::CliSeverity;
 
 #[derive(Debug, Clone, Args)]
@@ -149,15 +149,15 @@ pub async fn run_eval(args: EvalArgs) -> Result<EvalReport> {
             .model
             .clone()
             .context("--model (or GUARDIAN_LLM_MODEL) is required unless --offline is set")?;
-        let resolved = resolve_provider(args.provider, &args.base_url, &args.api_key_env)?;
-        let client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            base_url: resolved.base_url,
-            model: model.clone(),
-            fallback_model: None,
-            api_key: resolved.api_key,
-            allow_insecure_http: args.allow_insecure_http,
-            timeout_secs: args.timeout_secs,
-        })?;
+        let client = build_llm_client(
+            args.provider,
+            &args.base_url,
+            model.clone(),
+            None,
+            &args.api_key_env,
+            args.allow_insecure_http,
+            args.timeout_secs,
+        )?;
         (Some(client), model)
     };
 

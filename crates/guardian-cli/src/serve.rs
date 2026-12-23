@@ -28,10 +28,7 @@ use sha2::Sha256;
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::AbortHandle;
 
-use crate::llm::{
-    resolve_provider, validate_base_url, LlmProviderKind, OpenAiCompatibleClient,
-    OpenAiCompatibleConfig,
-};
+use crate::llm::{build_llm_client, resolve_provider, validate_base_url, LlmProviderKind};
 use crate::{
     execute_challenger_with_token, execute_review_with_token, CliConfigOverrides, CliSeverity,
     ReviewExecutionParams,
@@ -392,19 +389,24 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
         bail!("ERR_MISSING_WEBHOOK_SECRET: GUARDIAN_WEBHOOK_SECRET must not be empty");
     }
     let resolved_llm = resolve_provider(args.provider, &args.base_url, &args.api_key_env)?;
-    let validated_llm_url = validate_base_url(&resolved_llm.base_url, args.allow_insecure_http)?;
+    let validated_llm_url = if resolved_llm.base_url.starts_with("cli://") {
+        resolved_llm.base_url.clone()
+    } else {
+        validate_base_url(&resolved_llm.base_url, args.allow_insecure_http)?
+    };
     let private_key_pem = load_private_key_pem(&args)?;
     // Validate PEM key upfront so startup fails fast if misconfigured.
     let _ = create_app_jwt(args.app_id, &private_key_pem)?;
 
-    if let Ok(probe_client) = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-        base_url: validated_llm_url.clone(),
-        model: args.model.clone(),
-        fallback_model: None,
-        api_key: resolved_llm.api_key.clone(),
-        allow_insecure_http: args.allow_insecure_http,
-        timeout_secs: 10,
-    }) {
+    if let Ok(probe_client) = build_llm_client(
+        args.provider,
+        &args.base_url,
+        args.model.clone(),
+        None,
+        &args.api_key_env,
+        args.allow_insecure_http,
+        10,
+    ) {
         if let Err(err) = probe_client.check_models_endpoint().await {
             tracing::warn!(error = %err, "Startup LLM /models probe failed (continuing)");
             eprintln!("Warning: LLM provider probe failed ({err})");
