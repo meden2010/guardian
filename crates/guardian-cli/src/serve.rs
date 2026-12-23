@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,10 +25,13 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, USER_AGENT};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Semaphore};
 use tokio::task::AbortHandle;
 
-use crate::llm::validate_base_url;
+use crate::llm::{
+    resolve_provider, validate_base_url, LlmProviderKind, OpenAiCompatibleClient,
+    OpenAiCompatibleConfig,
+};
 use crate::{
     execute_challenger_with_token, execute_review_with_token, CliConfigOverrides, CliSeverity,
     ReviewExecutionParams,
@@ -56,6 +60,10 @@ pub struct ServeArgs {
     /// Path to GitHub App `.pem` private key file
     #[arg(long, env = "GUARDIAN_APP_PRIVATE_KEY_FILE")]
     pub app_private_key_file: Option<PathBuf>,
+
+    /// LLM / subscription provider preset (`nous`, `xai`, `hermes`, `ollama`, `openai`, `openrouter`, `gemini`)
+    #[arg(long, env = "GUARDIAN_LLM_PROVIDER", value_enum)]
+    pub provider: Option<LlmProviderKind>,
 
     /// OpenAI-compatible base URL (e.g. `http://127.0.0.1:11434/v1`)
     #[arg(
@@ -105,6 +113,14 @@ pub struct ServeArgs {
     #[arg(long, env = "GUARDIAN_NO_SUGGESTIONS")]
     pub no_suggestions: bool,
 
+    /// Enable deep multi-agent analysis for all webhook reviews
+    #[arg(long, env = "GUARDIAN_DEEP")]
+    pub deep: bool,
+
+    /// Maximum concurrent PR reviews running simultaneously
+    #[arg(long, env = "GUARDIAN_MAX_CONCURRENT_REVIEWS", default_value_t = 2)]
+    pub max_concurrent_reviews: usize,
+
     /// HTTP request timeout in seconds for LLM calls
     #[arg(long, env = "GUARDIAN_TIMEOUT_SECS", default_value_t = 240)]
     pub timeout_secs: u64,
@@ -121,6 +137,7 @@ struct ServerState {
     private_key_pem: String,
     http: Client,
     github_api_url: String,
+    llm_provider: Option<LlmProviderKind>,
     llm_base_url: String,
     model: String,
     fallback_model: Option<String>,
@@ -129,8 +146,10 @@ struct ServerState {
     allow_insecure_http: bool,
     timeout_secs: u64,
     overrides: CliConfigOverrides,
-    in_flight: Arc<Mutex<HashMap<String, AbortHandle>>>,
-    challenger_debounce: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    in_flight: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
+    challenger_debounce: Arc<Mutex<HashMap<String, (u64, AbortHandle)>>>,
+    next_task_id: Arc<AtomicU64>,
+    review_semaphore: Arc<Semaphore>,
 }
 
 #[derive(Debug, Serialize)]
@@ -174,6 +193,8 @@ struct WebhookUser {
 struct WebhookCommentBody {
     body: Option<String>,
     user: Option<WebhookUser>,
+    #[serde(default)]
+    author_association: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -240,6 +261,44 @@ fn extract_bot_comment_pr(event: &str, body: &[u8]) -> Option<(String, u64)> {
     Some((
         format!("{}#{}", payload.repository.full_name, pr_number),
         installation.id,
+    ))
+}
+
+/// Extracts `(pr_spec, installation_id, force_deep)` when an authorized human collaborator
+/// comments `/guardian review` (optionally with `--deep`) on a PR.
+fn extract_manual_review_command(event: &str, body: &[u8]) -> Option<(String, u64, bool)> {
+    if event != "issue_comment" {
+        return None;
+    }
+    let payload: BotCommentWebhook = serde_json::from_slice(body).ok()?;
+    if payload.action != "created" {
+        return None;
+    }
+    let installation = payload.installation?;
+    let issue = payload.issue?;
+    issue.pull_request.as_ref()?;
+    let comment = payload.comment?;
+    let author = comment.user?;
+    if is_external_bot(&author.login, author.user_type.as_deref()) {
+        return None;
+    }
+    let assoc = comment.author_association.as_deref().unwrap_or("");
+    if !matches!(assoc, "OWNER" | "MEMBER" | "COLLABORATOR") {
+        return None;
+    }
+    let text = comment.body.unwrap_or_default();
+    let cmd_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.to_ascii_lowercase().starts_with("/guardian review"))?;
+    let force_deep = cmd_line
+        .split_whitespace()
+        .any(|tok| tok.eq_ignore_ascii_case("--deep"));
+
+    Some((
+        format!("{}#{}", payload.repository.full_name, issue.number),
+        installation.id,
+        force_deep,
     ))
 }
 
@@ -332,10 +391,27 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
     if args.webhook_secret.trim().is_empty() {
         bail!("ERR_MISSING_WEBHOOK_SECRET: GUARDIAN_WEBHOOK_SECRET must not be empty");
     }
-    let validated_llm_url = validate_base_url(&args.base_url, args.allow_insecure_http)?;
+    let resolved_llm = resolve_provider(args.provider, &args.base_url, &args.api_key_env)?;
+    let validated_llm_url = validate_base_url(&resolved_llm.base_url, args.allow_insecure_http)?;
     let private_key_pem = load_private_key_pem(&args)?;
     // Validate PEM key upfront so startup fails fast if misconfigured.
     let _ = create_app_jwt(args.app_id, &private_key_pem)?;
+
+    if let Ok(probe_client) = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+        base_url: validated_llm_url.clone(),
+        model: args.model.clone(),
+        fallback_model: None,
+        api_key: resolved_llm.api_key.clone(),
+        allow_insecure_http: args.allow_insecure_http,
+        timeout_secs: 10,
+    }) {
+        if let Err(err) = probe_client.check_models_endpoint().await {
+            tracing::warn!(error = %err, "Startup LLM /models probe failed (continuing)");
+            eprintln!("Warning: LLM provider probe failed ({err})");
+        } else {
+            tracing::info!(provider = %resolved_llm.source_label, "LLM provider /models probe OK");
+        }
+    }
 
     let state = ServerState {
         webhook_secret: args.webhook_secret.as_bytes().to_vec(),
@@ -345,6 +421,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             .timeout(std::time::Duration::from_secs(30))
             .build()?,
         github_api_url: args.github_api_url.trim_end_matches('/').to_string(),
+        llm_provider: args.provider,
         llm_base_url: validated_llm_url,
         model: args.model,
         fallback_model: args.fallback_model,
@@ -359,10 +436,12 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             max_files: args.max_files,
             no_suggestions: args.no_suggestions,
             fail_on_error: false,
-            deep: false,
+            deep: args.deep,
         },
         in_flight: Arc::new(Mutex::new(HashMap::new())),
         challenger_debounce: Arc::new(Mutex::new(HashMap::new())),
+        next_task_id: Arc::new(AtomicU64::new(1)),
+        review_semaphore: Arc::new(Semaphore::new(args.max_concurrent_reviews.max(1))),
     };
 
     let app = build_router(state);
@@ -431,6 +510,16 @@ async fn webhook_handler(
         event,
         "pull_request_review" | "pull_request_review_comment" | "issue_comment"
     ) {
+        if let Some((pr_spec, installation_id, force_deep)) =
+            extract_manual_review_command(event, &body)
+        {
+            spawn_pr_review(&state, pr_spec.clone(), installation_id, force_deep).await;
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({"accepted": true, "mode": "manual_review", "pr": pr_spec})),
+            );
+        }
+
         let Some((pr_spec, installation_id)) = extract_bot_comment_pr(event, &body) else {
             return (
                 StatusCode::OK,
@@ -439,7 +528,9 @@ async fn webhook_handler(
         };
 
         let pr_key = pr_spec.clone();
+        let pr_key_cleanup = pr_spec.clone();
         let state_clone = state.clone();
+        let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
         let handle = tokio::spawn(async move {
             // Debounce burst comments (e.g. inline + summary from CodeRabbit/Copilot)
             // so Challenger runs once per PR wave and updates the summary cleanly.
@@ -448,10 +539,14 @@ async fn webhook_handler(
                 let safe = guardian_core::redact::redact_secrets(&format!("{err:#}"));
                 tracing::error!(pr = %pr_spec, error = %safe, "Webhook Challenger update failed");
             }
+            let mut guard = state_clone.challenger_debounce.lock().await;
+            if guard.get(&pr_key_cleanup).is_some_and(|(id, _)| *id == task_id) {
+                guard.remove(&pr_key_cleanup);
+            }
         });
 
         let mut guard = state.challenger_debounce.lock().await;
-        if let Some(prev) = guard.insert(pr_key, handle.abort_handle()) {
+        if let Some((_, prev)) = guard.insert(pr_key, (task_id, handle.abort_handle())) {
             prev.abort();
         }
 
@@ -496,34 +591,51 @@ async fn webhook_handler(
     };
 
     let pr_spec = format!("{}#{}", payload.repository.full_name, payload.number);
+    spawn_pr_review(&state, pr_spec.clone(), installation.id, false).await;
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"accepted": true, "pr": pr_spec})),
+    )
+}
+
+async fn spawn_pr_review(
+    state: &ServerState,
+    pr_spec: String,
+    installation_id: u64,
+    force_deep: bool,
+) {
     let pr_key = pr_spec.clone();
+    let pr_key_cleanup = pr_spec.clone();
     let state_clone = state.clone();
+    let task_id = state.next_task_id.fetch_add(1, Ordering::Relaxed);
 
     let handle = tokio::spawn(async move {
-        if let Err(err) = dispatch_pr_review(&state_clone, &pr_spec, installation.id).await {
+        let _permit = state_clone.review_semaphore.acquire().await;
+        if let Err(err) =
+            dispatch_pr_review(&state_clone, &pr_spec, installation_id, force_deep).await
+        {
             let safe = guardian_core::redact::redact_secrets(&format!("{err:#}"));
             tracing::error!(pr = %pr_spec, error = %safe, "Webhook PR review failed");
+        }
+        let mut guard = state_clone.in_flight.lock().await;
+        if guard.get(&pr_key_cleanup).is_some_and(|(id, _)| *id == task_id) {
+            guard.remove(&pr_key_cleanup);
         }
     });
 
     // Cancel any older in-flight review for the same PR (per-PR concurrency).
     let mut guard = state.in_flight.lock().await;
-    if let Some(prev) = guard.insert(pr_key, handle.abort_handle()) {
+    if let Some((_, prev)) = guard.insert(pr_key, (task_id, handle.abort_handle())) {
         prev.abort();
     }
-
-    (
-        StatusCode::ACCEPTED,
-        Json(
-            serde_json::json!({"accepted": true, "pr": format!("{}#{}", payload.repository.full_name, payload.number)}),
-        ),
-    )
 }
 
 async fn dispatch_pr_review(
     state: &ServerState,
     pr_spec: &str,
     installation_id: u64,
+    force_deep: bool,
 ) -> Result<()> {
     let token = mint_installation_token(
         &state.http,
@@ -534,6 +646,11 @@ async fn dispatch_pr_review(
     )
     .await?;
 
+    let mut overrides = state.overrides.clone();
+    if force_deep {
+        overrides.deep = true;
+    }
+
     let mut fail_on_error = false;
     execute_review_with_token(
         ReviewExecutionParams {
@@ -541,13 +658,14 @@ async fn dispatch_pr_review(
             staged: false,
             base: None,
             pr: Some(pr_spec.to_string()),
+            provider: state.llm_provider,
             base_url: state.llm_base_url.clone(),
             model: Some(state.model.clone()),
             fallback_model: state.fallback_model.clone(),
             secondary_model: state.secondary_model.clone(),
             api_key_env: state.api_key_env.clone(),
             allow_insecure_http: state.allow_insecure_http,
-            overrides: state.overrides.clone(),
+            overrides,
             local_config_path: None,
             timeout_secs: state.timeout_secs,
             record: None,
@@ -580,6 +698,7 @@ async fn dispatch_challenger(
         staged: false,
         base: None,
         pr: Some(pr_spec.to_string()),
+        provider: state.llm_provider,
         base_url: state.llm_base_url.clone(),
         model: Some(state.model.clone()),
         fallback_model: state.fallback_model.clone(),
@@ -638,6 +757,7 @@ mod tests {
             private_key_pem: String::new(),
             http: Client::new(),
             github_api_url: "https://api.github.com".into(),
+            llm_provider: None,
             llm_base_url: "https://api.openai.com/v1".into(),
             model: "qwen2.5-coder:7b".into(),
             fallback_model: None,
@@ -656,6 +776,8 @@ mod tests {
             },
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             challenger_debounce: Arc::new(Mutex::new(HashMap::new())),
+            next_task_id: Arc::new(AtomicU64::new(1)),
+            review_semaphore: Arc::new(Semaphore::new(2)),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -762,6 +884,57 @@ mod tests {
         }"#;
         assert_eq!(
             extract_bot_comment_pr("pull_request_review_comment", human_comment),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_manual_review_command_for_authorized_collaborators() {
+        let owner_cmd = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {
+                "body": "/guardian review --deep",
+                "author_association": "OWNER",
+                "user": {"login": "saul", "type": "User"}
+            }
+        }"#;
+        assert_eq!(
+            extract_manual_review_command("issue_comment", owner_cmd),
+            Some(("acme/repo#42".to_string(), 99, true))
+        );
+
+        let collab_cmd = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {
+                "body": "Please check again\n/guardian review",
+                "author_association": "COLLABORATOR",
+                "user": {"login": "teammate", "type": "User"}
+            }
+        }"#;
+        assert_eq!(
+            extract_manual_review_command("issue_comment", collab_cmd),
+            Some(("acme/repo#42".to_string(), 99, false))
+        );
+
+        let untrusted_cmd = br#"{
+            "action": "created",
+            "repository": {"full_name": "acme/repo"},
+            "installation": {"id": 99},
+            "issue": {"number": 42, "pull_request": {}},
+            "comment": {
+                "body": "/guardian review --deep",
+                "author_association": "NONE",
+                "user": {"login": "stranger", "type": "User"}
+            }
+        }"#;
+        assert_eq!(
+            extract_manual_review_command("issue_comment", untrusted_cmd),
             None
         );
     }
