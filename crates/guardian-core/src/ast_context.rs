@@ -316,157 +316,6 @@ fn render_numbered_slice(lines: &[&str], start_1based: u32, end_1based: u32) -> 
     out
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn extracts_typescript_imports_and_enclosing_function() {
-        let src = "\
-import { Invoice } from './types';
-
-export function splitAmount(total: number, seats: number): number {
-  if (seats <= 0) {
-    return 0;
-  }
-  const adjusted = total - 10;
-  return adjusted / seats;
-}
-";
-        let ctx = extract_file_context("src/billing.ts", src, &[8]).expect("ts context");
-        assert_eq!(ctx.language, "typescript");
-        assert_eq!(ctx.imports, vec!["import { Invoice } from './types';"]);
-        assert_eq!(ctx.scopes.len(), 1);
-        assert_eq!(ctx.scopes[0].start_line, 3);
-        assert!(ctx.scopes[0].numbered_code.contains("if (seats <= 0)"));
-    }
-
-    #[test]
-    fn extracts_rust_use_and_function_item() {
-        let src = "\
-use std::collections::HashMap;
-
-pub fn safe_div(a: i64, b: i64) -> Option<i64> {
-    if b == 0 {
-        return None;
-    }
-    Some(a / b)
-}
-";
-        let ctx = extract_file_context("src/math.rs", src, &[7]).expect("rust context");
-        assert_eq!(ctx.language, "rust");
-        assert_eq!(ctx.imports, vec!["use std::collections::HashMap;"]);
-        assert_eq!(ctx.scopes.len(), 1);
-        assert!(ctx.scopes[0].numbered_code.contains("if b == 0"));
-    }
-
-    #[test]
-    fn extracts_python_imports_and_function_definition() {
-        let src = "\
-from decimal import Decimal
-
-def unit_price(total: Decimal, qty: int) -> Decimal:
-    if qty <= 0:
-        raise ValueError('invalid qty')
-    return total / qty
-";
-        let ctx = extract_file_context("src/pricing.py", src, &[6]).expect("py context");
-        assert_eq!(ctx.language, "python");
-        assert_eq!(ctx.imports, vec!["from decimal import Decimal"]);
-        assert_eq!(ctx.scopes.len(), 1);
-        assert!(ctx.scopes[0].numbered_code.contains("if qty <= 0:"));
-    }
-
-    #[test]
-    fn extracts_php_namespace_use_and_method() {
-        let src = "\
-<?php
-namespace App\\Services;
-
-use App\\Models\\Order;
-
-class BillingService {
-    public function split(float $total, int $seats): float {
-        if ($seats <= 0) {
-            return 0.0;
-        }
-        return $total / $seats;
-    }
-}
-";
-        let ctx = extract_file_context("app/Services/BillingService.php", src, &[11])
-            .expect("php context");
-        assert_eq!(ctx.language, "php");
-        assert!(ctx
-            .imports
-            .iter()
-            .any(|i| i.contains("use App\\Models\\Order;")));
-        assert_eq!(ctx.scopes.len(), 1);
-        assert!(ctx.scopes[0].numbered_code.contains("if ($seats <= 0)"));
-    }
-
-    #[test]
-    fn extracts_go_imports_and_function_context() {
-        let src = "\
-package billing
-
-import \"errors\"
-
-func Split(total int, seats int) (int, error) {
-    if seats <= 0 {
-        return 0, errors.New(\"invalid seats\")
-    }
-    return total / seats, nil
-}
-";
-        let ctx = extract_file_context("pkg/billing.go", src, &[9]).expect("go context");
-        assert_eq!(ctx.language, "go");
-        assert!(ctx.imports.iter().any(|i| i.contains("package billing")));
-        assert_eq!(ctx.scopes.len(), 1);
-        assert!(ctx.scopes[0].numbered_code.contains("if seats <= 0"));
-    }
-
-    #[test]
-    fn extracts_sql_statement_scope_and_cross_file_definitions() {
-        let sql = "\
-CREATE TABLE invoices (
-    id UUID PRIMARY KEY,
-    total BIGINT NOT NULL
-);
-
-ALTER TABLE invoices ADD COLUMN tenant_id UUID NOT NULL;
-";
-        let ctx = extract_file_context("migrations/001.sql", sql, &[6]).expect("sql context");
-        assert_eq!(ctx.language, "sql");
-        assert_eq!(ctx.scopes.len(), 1);
-        assert!(ctx.scopes[0].numbered_code.contains("ALTER TABLE invoices"));
-
-        let diff = "+let x = calculate_discount(plan);\n";
-        let syms = extract_referenced_symbols(diff);
-        assert!(syms.contains(&"calculate_discount".to_string()));
-
-        let mut repo = HashMap::new();
-        repo.insert(
-            "src/pricing.rs".to_string(),
-            "pub fn calculate_discount(plan: &BillingPlan) -> u64 {\n    plan.rate\n}\n"
-                .to_string(),
-        );
-        let defs = extract_cross_file_definitions(&syms, &repo, &HashSet::new());
-        assert_eq!(defs.len(), 1);
-        assert_eq!(defs[0].symbol, "calculate_discount");
-        assert_eq!(defs[0].path, "src/pricing.rs");
-
-        let paired = detect_paired_tests(
-            &["src/billing.ts".to_string()],
-            &[
-                "src/billing.ts".to_string(),
-                "src/billing.test.ts".to_string(),
-            ],
-        );
-        assert_eq!(paired, vec!["src/billing.test.ts".to_string()]);
-    }
-}
-
 /// Deterministic SQL DDL/DML statement extractor around changed lines.
 fn extract_sql_context(
     path: &str,
@@ -680,4 +529,155 @@ pub fn detect_paired_tests(reviewed_paths: &[String], all_pr_paths: &[String]) -
         }
     }
     matched
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_typescript_imports_and_enclosing_function() {
+        let src = "\
+import { Invoice } from './types';
+
+export function splitAmount(total: number, seats: number): number {
+  if (seats <= 0) {
+    return 0;
+  }
+  const adjusted = total - 10;
+  return adjusted / seats;
+}
+";
+        let ctx = extract_file_context("src/billing.ts", src, &[8]).expect("ts context");
+        assert_eq!(ctx.language, "typescript");
+        assert_eq!(ctx.imports, vec!["import { Invoice } from './types';"]);
+        assert_eq!(ctx.scopes.len(), 1);
+        assert_eq!(ctx.scopes[0].start_line, 3);
+        assert!(ctx.scopes[0].numbered_code.contains("if (seats <= 0)"));
+    }
+
+    #[test]
+    fn extracts_rust_use_and_function_item() {
+        let src = "\
+use std::collections::HashMap;
+
+pub fn safe_div(a: i64, b: i64) -> Option<i64> {
+    if b == 0 {
+        return None;
+    }
+    Some(a / b)
+}
+";
+        let ctx = extract_file_context("src/math.rs", src, &[7]).expect("rust context");
+        assert_eq!(ctx.language, "rust");
+        assert_eq!(ctx.imports, vec!["use std::collections::HashMap;"]);
+        assert_eq!(ctx.scopes.len(), 1);
+        assert!(ctx.scopes[0].numbered_code.contains("if b == 0"));
+    }
+
+    #[test]
+    fn extracts_python_imports_and_function_definition() {
+        let src = "\
+from decimal import Decimal
+
+def unit_price(total: Decimal, qty: int) -> Decimal:
+    if qty <= 0:
+        raise ValueError('invalid qty')
+    return total / qty
+";
+        let ctx = extract_file_context("src/pricing.py", src, &[6]).expect("py context");
+        assert_eq!(ctx.language, "python");
+        assert_eq!(ctx.imports, vec!["from decimal import Decimal"]);
+        assert_eq!(ctx.scopes.len(), 1);
+        assert!(ctx.scopes[0].numbered_code.contains("if qty <= 0:"));
+    }
+
+    #[test]
+    fn extracts_php_namespace_use_and_method() {
+        let src = "\
+<?php
+namespace App\\Services;
+
+use App\\Models\\Order;
+
+class BillingService {
+    public function split(float $total, int $seats): float {
+        if ($seats <= 0) {
+            return 0.0;
+        }
+        return $total / $seats;
+    }
+}
+";
+        let ctx = extract_file_context("app/Services/BillingService.php", src, &[11])
+            .expect("php context");
+        assert_eq!(ctx.language, "php");
+        assert!(ctx
+            .imports
+            .iter()
+            .any(|i| i.contains("use App\\Models\\Order;")));
+        assert_eq!(ctx.scopes.len(), 1);
+        assert!(ctx.scopes[0].numbered_code.contains("if ($seats <= 0)"));
+    }
+
+    #[test]
+    fn extracts_go_imports_and_function_context() {
+        let src = "\
+package billing
+
+import \"errors\"
+
+func Split(total int, seats int) (int, error) {
+    if seats <= 0 {
+        return 0, errors.New(\"invalid seats\")
+    }
+    return total / seats, nil
+}
+";
+        let ctx = extract_file_context("pkg/billing.go", src, &[9]).expect("go context");
+        assert_eq!(ctx.language, "go");
+        assert!(ctx.imports.iter().any(|i| i.contains("package billing")));
+        assert_eq!(ctx.scopes.len(), 1);
+        assert!(ctx.scopes[0].numbered_code.contains("if seats <= 0"));
+    }
+
+    #[test]
+    fn extracts_sql_statement_scope_and_cross_file_definitions() {
+        let sql = "\
+CREATE TABLE invoices (
+    id UUID PRIMARY KEY,
+    total BIGINT NOT NULL
+);
+
+ALTER TABLE invoices ADD COLUMN tenant_id UUID NOT NULL;
+";
+        let ctx = extract_file_context("migrations/001.sql", sql, &[6]).expect("sql context");
+        assert_eq!(ctx.language, "sql");
+        assert_eq!(ctx.scopes.len(), 1);
+        assert!(ctx.scopes[0].numbered_code.contains("ALTER TABLE invoices"));
+
+        let diff = "+let x = calculate_discount(plan);\n";
+        let syms = extract_referenced_symbols(diff);
+        assert!(syms.contains(&"calculate_discount".to_string()));
+
+        let mut repo = HashMap::new();
+        repo.insert(
+            "src/pricing.rs".to_string(),
+            "pub fn calculate_discount(plan: &BillingPlan) -> u64 {\n    plan.rate\n}\n"
+                .to_string(),
+        );
+        let defs = extract_cross_file_definitions(&syms, &repo, &HashSet::new());
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].symbol, "calculate_discount");
+        assert_eq!(defs[0].path, "src/pricing.rs");
+
+        let paired = detect_paired_tests(
+            &["src/billing.ts".to_string()],
+            &[
+                "src/billing.ts".to_string(),
+                "src/billing.test.ts".to_string(),
+            ],
+        );
+        assert_eq!(paired, vec!["src/billing.test.ts".to_string()]);
+    }
 }
