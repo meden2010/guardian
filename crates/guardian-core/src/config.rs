@@ -48,6 +48,7 @@ pub struct RepoReviewSection {
     pub skip_bots: Option<bool>,
     pub categories: Option<Vec<FindingCategory>>,
     pub deep: Option<bool>,
+    pub critic: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -134,6 +135,9 @@ pub fn apply_repo_config(base: &ReviewConfig, repo: &RepoConfigFile) -> ReviewCo
     if let Some(deep) = repo.review.deep {
         cfg.deep = deep;
     }
+    if let Some(critic) = repo.review.critic {
+        cfg.critic = critic;
+    }
     if let Some(max_f) = repo.limits.max_files {
         cfg.max_files = max_f;
     }
@@ -203,6 +207,7 @@ fn collect_unknown_key_warnings(val: &serde_yaml::Value) -> Vec<String> {
                         "skip_bots",
                         "categories",
                         "deep",
+                        "critic",
                     ],
                     &mut warnings,
                 );

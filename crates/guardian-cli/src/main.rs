@@ -81,6 +81,10 @@ enum Commands {
         #[arg(long, env = "GUARDIAN_DEEP")]
         deep: bool,
 
+        /// Enable Critic verification pass to drop false positives (overrides `.guardian.yml` `review.critic`)
+        #[arg(long, env = "GUARDIAN_CRITIC")]
+        critic: bool,
+
         /// GitHub PR (`owner/repo#123` or URL). Auto-detected in GitHub Actions if omitted.
         #[arg(long, env = "GUARDIAN_PR")]
         pr: Option<String>,
@@ -487,6 +491,7 @@ pub struct CliConfigOverrides {
     pub no_suggestions: bool,
     pub fail_on_error: bool,
     pub deep: bool,
+    pub critic: bool,
 }
 
 pub struct ReviewExecutionParams {
@@ -550,6 +555,9 @@ fn resolve_effective_config(
     if overrides.deep {
         cfg.deep = true;
     }
+    if overrides.critic {
+        cfg.critic = true;
+    }
     Ok(cfg)
 }
 
@@ -559,6 +567,7 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
         staged,
         base,
         deep,
+        critic,
         pr,
         use_profile,
         profiles_file,
@@ -611,6 +620,7 @@ async fn run_review(cmd: Commands, effective_fail_on_error: &mut bool) -> Result
                 no_suggestions,
                 fail_on_error,
                 deep,
+                critic,
             },
             local_config_path,
             timeout_secs,
@@ -1128,7 +1138,7 @@ pub async fn execute_review_with_token(
                     pr_collisions: &pr_collisions,
                     config: &config,
                     secondary_client: secondary_client.as_ref(),
-                    use_critic: false,
+                    use_critic: config.critic,
                 },
             )
             .await?;
@@ -1441,6 +1451,7 @@ review:
   min_severity: high
   max_comments: 5
   skip_drafts: false
+  critic: true
 limits:
   max_files: 20
 behavior:
@@ -1455,6 +1466,7 @@ behavior:
             no_suggestions: true,
             fail_on_error: true,
             deep: false,
+            critic: false,
         };
 
         let effective = resolve_effective_config(Some(yaml), &overrides).expect("resolve");
@@ -1466,5 +1478,6 @@ behavior:
         assert!(effective.skip_bots); // default
         assert!(!effective.suggestions_enabled); // CLI --no-suggestions wins
         assert!(effective.fail_on_error); // CLI --fail-on-error wins
+        assert!(effective.critic); // from .guardian.yml
     }
 }
