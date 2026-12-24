@@ -741,8 +741,15 @@ impl AnthropicClient {
         cloned
     }
 
-    pub async fn chat_json(&self, system_prompt: &str, user_prompt: &str) -> Result<(String, TokenUsage)> {
-        match self.send_messages(&self.model, system_prompt, user_prompt).await {
+    pub async fn chat_json(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<(String, TokenUsage)> {
+        match self
+            .send_messages(&self.model, system_prompt, user_prompt)
+            .await
+        {
             Ok(res) => Ok(res),
             Err(primary_err) => {
                 if let Some(fb) = self
@@ -853,11 +860,13 @@ impl AnthropicClient {
                 let repair_prompt = format!(
                     "{user_prompt}\n\nYour previous response was not valid JSON ({first_err}). Return ONLY valid JSON matching `{{\"findings\": [...]}}`."
                 );
-                let (second_text, retry_usage) = self.chat_json(system_prompt, &repair_prompt).await?;
+                let (second_text, retry_usage) =
+                    self.chat_json(system_prompt, &repair_prompt).await?;
                 usage.prompt_tokens += retry_usage.prompt_tokens;
                 usage.completion_tokens += retry_usage.completion_tokens;
-                let output = parse_llm_output(&second_text)
-                    .context("ERR_LLM_MALFORMED_JSON: Anthropic retry also returned invalid JSON")?;
+                let output = parse_llm_output(&second_text).context(
+                    "ERR_LLM_MALFORMED_JSON: Anthropic retry also returned invalid JSON",
+                )?;
                 Ok(LlmCallStats {
                     output,
                     usage,
@@ -909,7 +918,11 @@ impl CliSubprocessClient {
         Ok(())
     }
 
-    pub async fn chat_json(&self, system_prompt: &str, user_prompt: &str) -> Result<(String, TokenUsage)> {
+    pub async fn chat_json(
+        &self,
+        system_prompt: &str,
+        user_prompt: &str,
+    ) -> Result<(String, TokenUsage)> {
         use tokio::io::AsyncWriteExt;
 
         let full_prompt = format!("{system_prompt}\n\n{user_prompt}");
@@ -989,11 +1002,13 @@ impl CliSubprocessClient {
                 let repair_prompt = format!(
                     "{user_prompt}\n\nYour previous response was not valid JSON ({first_err}). Return ONLY valid JSON matching `{{\"findings\": [...]}}`."
                 );
-                let (second_text, retry_usage) = self.chat_json(system_prompt, &repair_prompt).await?;
+                let (second_text, retry_usage) =
+                    self.chat_json(system_prompt, &repair_prompt).await?;
                 usage.prompt_tokens += retry_usage.prompt_tokens;
                 usage.completion_tokens += retry_usage.completion_tokens;
-                let output = parse_llm_output(&second_text)
-                    .context("ERR_LLM_MALFORMED_JSON: CLI provider retry also returned invalid JSON")?;
+                let output = parse_llm_output(&second_text).context(
+                    "ERR_LLM_MALFORMED_JSON: CLI provider retry also returned invalid JSON",
+                )?;
                 Ok(LlmCallStats {
                     output,
                     usage,
@@ -1319,8 +1334,12 @@ mod tests {
 
     #[test]
     fn resolves_provider_presets_cleanly() {
-        let ollama = resolve_provider(Some(LlmProviderKind::Ollama), DEFAULT_OPENAI_BASE_URL, "GUARDIAN_LLM_API_KEY")
-            .expect("ollama preset");
+        let ollama = resolve_provider(
+            Some(LlmProviderKind::Ollama),
+            DEFAULT_OPENAI_BASE_URL,
+            "GUARDIAN_LLM_API_KEY",
+        )
+        .expect("ollama preset");
         assert_eq!(ollama.base_url, DEFAULT_OLLAMA_BASE_URL);
 
         let openrouter = resolve_provider(
@@ -1368,10 +1387,7 @@ mod tests {
             fallback_model: None,
             api_key: "sk-ant-test".to_string(),
         };
-        let stats = client
-            .review("sys", "usr")
-            .await
-            .expect("anthropic review");
+        let stats = client.review("sys", "usr").await.expect("anthropic review");
         assert!(stats.output.findings.is_empty());
         assert_eq!(stats.usage.prompt_tokens, 42);
         assert_eq!(stats.usage.completion_tokens, 7);

@@ -612,7 +612,10 @@ async fn webhook_handler(
                 tracing::error!(pr = %pr_spec, error = %safe, "Webhook Challenger update failed");
             }
             let mut guard = state_clone.challenger_debounce.lock().await;
-            if guard.get(&pr_key_cleanup).is_some_and(|(id, _)| *id == task_id) {
+            if guard
+                .get(&pr_key_cleanup)
+                .is_some_and(|(id, _)| *id == task_id)
+            {
                 guard.remove(&pr_key_cleanup);
             }
         });

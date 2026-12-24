@@ -97,9 +97,7 @@ pub fn parse_profiles_yaml(raw: &str) -> Result<ProfilesFile> {
 fn validate_profiles(file: &ProfilesFile) -> Result<()> {
     if let Some(def) = &file.default_profile {
         if !file.profiles.contains_key(def) {
-            bail!(
-                "ERR_PROFILE_NOT_FOUND: default_profile `{def}` is not defined in `profiles`"
-            );
+            bail!("ERR_PROFILE_NOT_FOUND: default_profile `{def}` is not defined in `profiles`");
         }
     }
     for (name, prof) in &file.profiles {
@@ -126,7 +124,10 @@ fn validate_profiles(file: &ProfilesFile) -> Result<()> {
 
 impl ProfilesFile {
     /// Resolves `(profile_name, profile)` using explicit `--use` or `default_profile`.
-    pub fn resolve<'a>(&'a self, requested: Option<&str>) -> Result<Option<(&'a str, &'a ProviderProfile)>> {
+    pub fn resolve<'a>(
+        &'a self,
+        requested: Option<&str>,
+    ) -> Result<Option<(&'a str, &'a ProviderProfile)>> {
         if let Some(name) = requested.map(str::trim).filter(|s| !s.is_empty()) {
             let Some((k, v)) = self.profiles.get_key_value(name) else {
                 let available: Vec<&str> = self.profiles.keys().map(String::as_str).collect();
@@ -145,7 +146,10 @@ impl ProfilesFile {
         Ok(None)
     }
 
-    pub fn get_fallback<'a>(&'a self, profile: &ProviderProfile) -> Option<(&'a str, &'a ProviderProfile)> {
+    pub fn get_fallback<'a>(
+        &'a self,
+        profile: &ProviderProfile,
+    ) -> Option<(&'a str, &'a ProviderProfile)> {
         let fb = profile.fallback_profile.as_deref()?;
         self.profiles
             .get_key_value(fb)
@@ -184,7 +188,10 @@ profiles:
 
         let (c_name, c_prof) = parsed.resolve(Some("claude")).unwrap().unwrap();
         assert_eq!(c_name, "claude");
-        assert_eq!(c_prof.parsed_provider().unwrap(), LlmProviderKind::ClaudeCli);
+        assert_eq!(
+            c_prof.parsed_provider().unwrap(),
+            LlmProviderKind::ClaudeCli
+        );
     }
 
     #[test]

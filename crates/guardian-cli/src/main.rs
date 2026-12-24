@@ -384,7 +384,10 @@ fn run_validate(path: &Path) -> Result<()> {
 }
 
 async fn run_providers(profiles_file: Option<&Path>) -> Result<()> {
-    println!("Guardian v{} — Provider & Subscription Status\n", guardian_core::VERSION);
+    println!(
+        "Guardian v{} — Provider & Subscription Status\n",
+        guardian_core::VERSION
+    );
 
     println!("API Keys (environment):");
     for (label, env_name) in [
@@ -447,11 +450,7 @@ async fn run_providers(profiles_file: Option<&Path>) -> Result<()> {
         println!(
             "  {} {preset:<12} (`{bin}`) : {}",
             if installed { "✓" } else { "·" },
-            if installed {
-                "installed"
-            } else {
-                hint
-            }
+            if installed { "installed" } else { hint }
         );
     }
 

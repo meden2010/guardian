@@ -206,8 +206,12 @@ fn split_oversized_hunks(hunks: &[Hunk], max_chars: usize) -> Vec<Hunk> {
                 let first = chunk_lines.first();
                 out.push(Hunk {
                     header: hunk.header.clone(),
-                    old_start: first.and_then(|l: &guardian_core::diff::DiffLine| l.old_lineno).unwrap_or(hunk.old_start),
-                    new_start: first.and_then(|l: &guardian_core::diff::DiffLine| l.new_lineno).unwrap_or(hunk.new_start),
+                    old_start: first
+                        .and_then(|l: &guardian_core::diff::DiffLine| l.old_lineno)
+                        .unwrap_or(hunk.old_start),
+                    new_start: first
+                        .and_then(|l: &guardian_core::diff::DiffLine| l.new_lineno)
+                        .unwrap_or(hunk.new_start),
                     lines: std::mem::take(&mut chunk_lines),
                 });
                 chunk_chars = 0;
@@ -715,15 +719,17 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = LlmClient::from(OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            base_url: format!("{}/v1", server.uri()),
-            model: "test-model".to_string(),
-            fallback_model: None,
-            api_key: None,
-            allow_insecure_http: true,
-            timeout_secs: 10,
-        })
-        .expect("client"));
+        let client = LlmClient::from(
+            OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
+                base_url: format!("{}/v1", server.uri()),
+                model: "test-model".to_string(),
+                fallback_model: None,
+                api_key: None,
+                allow_insecure_http: true,
+                timeout_secs: 10,
+            })
+            .expect("client"),
+        );
 
         let cfg = ReviewConfig {
             deep: true,
