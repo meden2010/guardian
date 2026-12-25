@@ -130,6 +130,10 @@ pub struct ServeArgs {
     #[arg(long, env = "GUARDIAN_DEEP")]
     pub deep: bool,
 
+    /// Enable Critic verification pass to drop false positives for all webhook reviews
+    #[arg(long, env = "GUARDIAN_CRITIC")]
+    pub critic: bool,
+
     /// Maximum concurrent PR reviews running simultaneously
     #[arg(long, env = "GUARDIAN_MAX_CONCURRENT_REVIEWS", default_value_t = 2)]
     pub max_concurrent_reviews: usize,
@@ -504,6 +508,7 @@ pub async fn run_serve(args: ServeArgs) -> Result<()> {
             no_suggestions: args.no_suggestions,
             fail_on_error: false,
             deep: args.deep,
+            critic: args.critic,
         },
         in_flight: Arc::new(Mutex::new(HashMap::new())),
         challenger_debounce: Arc::new(Mutex::new(HashMap::new())),
@@ -607,7 +612,10 @@ async fn webhook_handler(
                 tracing::error!(pr = %pr_spec, error = %safe, "Webhook Challenger update failed");
             }
             let mut guard = state_clone.challenger_debounce.lock().await;
-            if guard.get(&pr_key_cleanup).is_some_and(|(id, _)| *id == task_id) {
+            if guard
+                .get(&pr_key_cleanup)
+                .is_some_and(|(id, _)| *id == task_id)
+            {
                 guard.remove(&pr_key_cleanup);
             }
         });
@@ -894,6 +902,7 @@ mod tests {
                 no_suggestions: false,
                 fail_on_error: false,
                 deep: false,
+                critic: false,
             },
             in_flight: Arc::new(Mutex::new(HashMap::new())),
             challenger_debounce: Arc::new(Mutex::new(HashMap::new())),

@@ -182,6 +182,7 @@ pub struct ReviewConfig {
     pub suggestions_enabled: bool,
     pub enabled_categories: Vec<FindingCategory>,
     pub deep: bool,
+    pub critic: bool,
     pub fix_advisor: FixAdvisorConfig,
     pub rules: Vec<TeamRule>,
 }
@@ -200,6 +201,7 @@ impl Default for ReviewConfig {
             suggestions_enabled: true,
             enabled_categories: FindingCategory::all_supported(),
             deep: true,
+            critic: false,
             fix_advisor: FixAdvisorConfig::default(),
             rules: Vec::new(),
         }

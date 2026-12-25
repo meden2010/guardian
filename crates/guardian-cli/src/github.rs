@@ -25,7 +25,8 @@ pub fn clamp_github_comment_body(body: &str) -> String {
     if body.chars().count() <= MAX_GITHUB_COMMENT_CHARS {
         return body.to_string();
     }
-    let suffix = "\n\n> ⚠️ *Summary truncated to stay within GitHub's 65,536-character comment limit.*\n";
+    let suffix =
+        "\n\n> ⚠️ *Summary truncated to stay within GitHub's 65,536-character comment limit.*\n";
     let budget = MAX_GITHUB_COMMENT_CHARS.saturating_sub(suffix.chars().count());
     let mut out: String = body.chars().take(budget).collect();
     if let Some(last_nl) = out.rfind('\n') {
@@ -375,7 +376,10 @@ impl GitHubClient {
                 .context("ERR_GITHUB_NETWORK: failed fetching paginated PR files")?;
 
             if !resp.status().is_success() {
-                bail!("ERR_GITHUB_DIFF_HTTP: paginated /files returned HTTP {}", resp.status());
+                bail!(
+                    "ERR_GITHUB_DIFF_HTTP: paginated /files returned HTTP {}",
+                    resp.status()
+                );
             }
 
             let files: Vec<PaginatedPrFile> = resp
