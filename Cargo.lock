@@ -511,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "guardian-pr-cli"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "guardian-pr-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "serde",
  "serde_json",
