@@ -201,7 +201,7 @@ impl Default for ReviewConfig {
             suggestions_enabled: true,
             enabled_categories: FindingCategory::all_supported(),
             deep: true,
-            critic: false,
+            critic: true,
             fix_advisor: FixAdvisorConfig::default(),
             rules: Vec::new(),
         }
