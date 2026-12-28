@@ -1,6 +1,6 @@
 //! Lightweight GitHub REST adapter for fetching PR diffs, fingerprints, and publishing atomic reviews.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -1137,7 +1137,8 @@ impl GitHubClient {
     }
 
     /// Posts direct threaded replies under each external bot's inline PR review comment,
-    /// skipping any thread where Guardian already replied (`CHALLENGER_REPLY_MARKER`).
+    /// updating Guardian's existing reply (`CHALLENGER_REPLY_MARKER`) in-place via PATCH
+    /// if the verdict/summary changed, and skipping unchanged threads.
     pub async fn post_challenger_replies(
         &self,
         pr: &PrRef,
@@ -1150,13 +1151,14 @@ impl GitHubClient {
 
         #[derive(Deserialize)]
         struct ReplyCheckItem {
+            id: u64,
             #[serde(default)]
             in_reply_to_id: Option<u64>,
             #[serde(default)]
             body: String,
         }
 
-        let mut already_replied: HashSet<u64> = HashSet::new();
+        let mut existing_replies: HashMap<u64, (u64, String)> = HashMap::new();
         let list_url = format!(
             "{}/repos/{}/{}/pulls/{}/comments?per_page=100",
             self.api_base, pr.owner, pr.repo, pr.number
@@ -1178,7 +1180,7 @@ impl GitHubClient {
                             .body
                             .contains(guardian_core::filter::CHALLENGER_REPLY_MARKER)
                         {
-                            already_replied.insert(parent_id);
+                            existing_replies.insert(parent_id, (item.id, item.body));
                         }
                     }
                 }
@@ -1190,10 +1192,48 @@ impl GitHubClient {
             let Some(comment_id) = note.comment_id else {
                 continue;
             };
-            if already_replied.contains(&comment_id) {
+            let reply_body = guardian_core::filter::format_challenger_reply(note, language);
+            if let Some((reply_id, existing_body)) = existing_replies.get(&comment_id) {
+                if existing_body.trim() == reply_body.trim() {
+                    continue;
+                }
+                let patch_url = format!(
+                    "{}/repos/{}/{}/pulls/comments/{reply_id}",
+                    self.api_base, pr.owner, pr.repo
+                );
+                match self
+                    .http
+                    .patch(&patch_url)
+                    .header(USER_AGENT, "guardian-pr-reviewer")
+                    .header(ACCEPT, "application/vnd.github+json")
+                    .header(AUTHORIZATION, format!("Bearer {}", self.token))
+                    .json(&CommentBody { body: &reply_body })
+                    .send()
+                    .await
+                {
+                    Ok(r) if r.status().is_success() => {
+                        existing_replies.insert(comment_id, (*reply_id, reply_body));
+                        posted += 1;
+                    }
+                    Ok(r) => {
+                        tracing::warn!(
+                            comment_id,
+                            reply_id,
+                            status = %r.status(),
+                            "Failed updating Challenger threaded reply"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            comment_id,
+                            reply_id,
+                            error = %err,
+                            "Error updating Challenger threaded reply"
+                        );
+                    }
+                }
                 continue;
             }
-            let reply_body = guardian_core::filter::format_challenger_reply(note, language);
             let reply_url = format!(
                 "{}/repos/{}/{}/pulls/{}/comments/{}/replies",
                 self.api_base, pr.owner, pr.repo, pr.number, comment_id
@@ -1209,7 +1249,12 @@ impl GitHubClient {
                 .await
             {
                 Ok(r) if r.status().is_success() => {
-                    already_replied.insert(comment_id);
+                    let created_id = r
+                        .json::<ReplyCheckItem>()
+                        .await
+                        .map(|item| item.id)
+                        .unwrap_or(0);
+                    existing_replies.insert(comment_id, (created_id, reply_body));
                     posted += 1;
                 }
                 Ok(r) => {
@@ -1549,5 +1594,85 @@ mod tests {
         let clamped = clamp_github_comment_body(&huge);
         assert!(clamped.chars().count() <= MAX_GITHUB_COMMENT_CHARS);
         assert!(clamped.contains("truncated"));
+    }
+
+    #[tokio::test]
+    async fn challenger_replies_patch_when_verdict_changes_and_skip_when_unchanged() {
+        use guardian_core::types::ChallengerVerdict;
+
+        let server = MockServer::start().await;
+        let gh = GitHubClient::new(server.uri(), "ghs_test".to_string()).expect("client");
+        let pr = PrRef {
+            owner: "acme".into(),
+            repo: "app".into(),
+            number: 12,
+        };
+
+        let valid_note = ChallengerNote {
+            comment_id: Some(100),
+            reviewer: "coderabbitai[bot]".into(),
+            path: "src/app.ts".into(),
+            line: Some(10),
+            verdict: ChallengerVerdict::Valid,
+            summary: String::new(),
+        };
+        let fp_note = ChallengerNote {
+            comment_id: Some(200),
+            reviewer: "coderabbitai[bot]".into(),
+            path: "src/app.ts".into(),
+            line: Some(20),
+            verdict: ChallengerVerdict::FalsePositive,
+            summary: "Ya existe guard en el diff.".into(),
+        };
+        let unchanged_body = guardian_core::filter::format_challenger_reply(&valid_note, "es");
+        let stale_body = guardian_core::filter::format_challenger_reply(
+            &ChallengerNote {
+                verdict: ChallengerVerdict::Valid,
+                summary: String::new(),
+                ..fp_note.clone()
+            },
+            "es",
+        );
+
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/app/pulls/12/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                { "id": 1001, "in_reply_to_id": 100, "body": unchanged_body },
+                { "id": 1002, "in_reply_to_id": 200, "body": stale_body }
+            ])))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/app/pulls/comments/1002"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "id": 1002 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/repos/acme/app/pulls/12/comments/300/replies"))
+            .respond_with(
+                ResponseTemplate::new(201).set_body_json(serde_json::json!({ "id": 1003 })),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let new_note = ChallengerNote {
+            comment_id: Some(300),
+            reviewer: "coderabbitai[bot]".into(),
+            path: "src/app.ts".into(),
+            line: Some(30),
+            verdict: ChallengerVerdict::FlawedFix,
+            summary: "Rompe tipos.".into(),
+        };
+
+        let updated = gh
+            .post_challenger_replies(&pr, &[valid_note, fp_note, new_note], "es")
+            .await;
+        assert_eq!(updated, 2);
     }
 }
